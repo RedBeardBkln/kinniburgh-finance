@@ -82,8 +82,8 @@ export default function TermsPage() {
             </p>
             <p>
               <strong>For help:</strong> reply <strong>HELP</strong> to any message, or e-mail{" "}
-              <a href="mailto:ekinniburgh@gmail.com" className="underline hover:text-muted-foreground">
-                ekinniburgh@gmail.com
+              <a href="mailto:support@ericandeva.com" className="underline hover:text-muted-foreground">
+                support@ericandeva.com
               </a>
               .
             </p>
@@ -110,8 +110,8 @@ export default function TermsPage() {
             <p>
               Eric Kinniburgh Consulting, LLC
               <br />
-              <a href="mailto:ekinniburgh@gmail.com" className="underline hover:text-muted-foreground">
-                ekinniburgh@gmail.com
+              <a href="mailto:support@ericandeva.com" className="underline hover:text-muted-foreground">
+                support@ericandeva.com
               </a>
             </p>
           </section>

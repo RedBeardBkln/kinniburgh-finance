@@ -174,10 +174,10 @@ export default function PrivacyPage() {
               <strong>Eric Kinniburgh</strong>
               <br />
               <a
-                href="mailto:ekinniburgh@gmail.com"
+                href="mailto:support@ericandeva.com"
                 className="underline hover:text-muted-foreground"
               >
-                ekinniburgh@gmail.com
+                support@ericandeva.com
               </a>
             </p>
           </section>
