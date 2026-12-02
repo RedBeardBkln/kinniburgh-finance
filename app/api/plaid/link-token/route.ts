@@ -81,8 +81,12 @@ export async function GET(req: Request) {
     // product the Item was not created with (Liabilities, for card statements) has
     // to be asked for explicitly with `additional_consented_products`; without it
     // Plaid answers liabilitiesGet with ADDITIONAL_CONSENT_REQUIRED no matter how
-    // often the bank is re-linked. New connections request Transactions +
-    // Liabilities so card statement data is available from day one.
+    // often the bank is re-linked. New connections require only Transactions and
+    // ask for Liabilities CONSENT: listing Liabilities in `products` makes Plaid
+    // refuse any login with no card or loan account ("No liability accounts",
+    // e.g. a TD Bank business checking-only login). With consent, the sync's
+    // liabilitiesGet still fetches card statement data where cards exist, and a
+    // checking-only login answers NO_LIABILITY_ACCOUNTS, which the sync ignores.
     if (accessToken) {
       try {
         const response = await getPlaidClient().linkTokenCreate({
@@ -101,7 +105,8 @@ export async function GET(req: Request) {
 
     const response = await getPlaidClient().linkTokenCreate({
       ...baseRequest,
-      products: accessToken ? undefined : [Products.Transactions, Products.Liabilities],
+      products: accessToken ? undefined : [Products.Transactions],
+      additional_consented_products: accessToken ? undefined : [Products.Liabilities],
       access_token: accessToken,
     });
 

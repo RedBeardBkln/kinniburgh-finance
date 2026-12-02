@@ -38,11 +38,11 @@ describe("link token: Liabilities consent", () => {
     expect(second.access_token).toBe("access-token");
   });
 
-  it("a new connection still requests Transactions + Liabilities as products", async () => {
+  it("a new connection requires only Transactions and asks Liabilities as consent (checking-only logins link)", async () => {
     linkTokenCreate.mockResolvedValueOnce(ok("tok-3"));
     await GET(req());
     const arg = linkTokenCreate.mock.calls[0]![0];
-    expect(arg.products).toEqual(["transactions", "liabilities"]);
-    expect(arg.additional_consented_products).toBeUndefined();
+    expect(arg.products).toEqual(["transactions"]);
+    expect(arg.additional_consented_products).toEqual(["liabilities"]);
   });
 });
