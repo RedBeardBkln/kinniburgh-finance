@@ -144,6 +144,59 @@ export interface TagRuleCandidate {
   accountIds?: string[] | null; // multi-account filter; takes priority over accountId
 }
 
+export type PayeeMatchKind = "exact" | "prefix" | "contains" | "words";
+
+/**
+ * Whole words of a payee or pattern, ignoring case and symbols
+ * ("PAMELA KELLY-KIN" -> ["pamela", "kelly", "kin"]).
+ */
+function payeeWords(s: string): string[] {
+  return normalizePayee(s).split(" ").filter((w) => w.length > 0);
+}
+
+/**
+ * True when every word of `pattern` appears as a whole word in `payee`, in
+ * the same order, with any other words allowed in between. This is what lets
+ * the rule "td zelle sent pamela kelly kin" match the bank's
+ * "TD ZELLE SENT 633500J02N81 Zelle PAMELA KELLY-KIN": the bank inserts a
+ * one-off reference number (and a repeated "Zelle") in the middle, so the
+ * plain contains-match can never succeed for any Zelle payment.
+ */
+export function patternWordsInOrder(payee: string, pattern: string): boolean {
+  const want = payeeWords(pattern);
+  if (want.length < 2) return false; // a single word is already covered by contains
+  const have = payeeWords(payee);
+  let i = 0;
+  for (const w of have) {
+    if (w === want[i]) i++;
+    if (i === want.length) return true;
+  }
+  return false;
+}
+
+/**
+ * How a transaction payee matches a rule's payee pattern, or null for no match.
+ * exact / prefix / contains compare alnum()-stripped strings (apostrophes,
+ * hyphens and spaces don't matter); "words" is the in-order whole-word match
+ * above, used only when the stricter forms fail.
+ */
+export function payeeMatchKind(normalizedPayee: string, pattern: string): PayeeMatchKind | null {
+  const sp = alnum(normalizedPayee);
+  const sPattern = alnum(pattern);
+  if (sp === sPattern) return "exact";
+  if (sp.startsWith(sPattern)) return "prefix";
+  if (sp.includes(sPattern)) return "contains";
+  if (patternWordsInOrder(normalizedPayee, pattern)) return "words";
+  return null;
+}
+
+const PAYEE_MATCH_SCORE: Record<PayeeMatchKind, number> = {
+  exact: 100,
+  prefix: 50,
+  contains: 25, // handles bank-prefixed payees like "POS TARGET 00123"
+  words: 15, // pattern words in order with other words (reference numbers) between
+};
+
 /**
  * Find the best matching tag rule for a transaction.
  * Returns the tagId of the highest-priority match, or null if none found.
@@ -166,19 +219,11 @@ export function matchTagRule(
   for (const rule of rules) {
     let score = 0;
 
-    // Payee match — use alnum-only comparison so apostrophes/hyphens don't matter
+    // Payee match — see payeeMatchKind (apostrophes/hyphens don't matter)
     if (rule.payeePattern) {
-      const sp = alnum(normalizedPayee);
-      const sPattern = alnum(rule.payeePattern);
-      if (sp === sPattern) {
-        score += 100; // exact
-      } else if (sp.startsWith(sPattern)) {
-        score += 50; // prefix
-      } else if (sp.includes(sPattern)) {
-        score += 25; // contains (handles bank-prefixed payees like "POS TARGET 00123")
-      } else {
-        continue; // no match
-      }
+      const kind = payeeMatchKind(normalizedPayee, rule.payeePattern);
+      if (!kind) continue; // no match
+      score += PAYEE_MATCH_SCORE[kind];
     }
 
     // Amount range

@@ -3,7 +3,7 @@
 import { auth } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { Prisma } from "@prisma/client";
-import { normalizePayee, normalizePattern, matchTagRule, alnum } from "@/lib/tags";
+import { normalizePayee, normalizePattern, matchTagRule, payeeMatchKind } from "@/lib/tags";
 import { autoAssignGlCodes } from "@/lib/gl-code-resolver";
 import type { RuleConflictView, RuleShape } from "@/lib/tag-rule-conflicts";
 import {
@@ -393,15 +393,9 @@ export async function previewRetroactiveRule(
   // would otherwise make matching silently fail forever for that row, with
   // no way to notice short of re-deriving live like this.
   const normalizedPayee = normalizePayee(tx.payeeRaw ?? tx.payeeNormalized ?? "");
-      const sp = alnum(normalizedPayee);
-      const sPattern = alnum(pattern);
-      if (sp === sPattern) {
-        isExactMatch = true;
-      } else if (sp.includes(sPattern)) {
-        isExactMatch = false;
-      } else {
-        continue;
-      }
+      const kind = payeeMatchKind(normalizedPayee, pattern);
+      if (!kind) continue;
+      isExactMatch = kind === "exact";
     }
 
     // Amount range

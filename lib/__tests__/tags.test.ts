@@ -195,4 +195,47 @@ describe("matchTagRule", () => {
       })
     ).toBe("grocery-tag");
   });
+
+  describe("pattern words in order with a reference number between them (Zelle)", () => {
+    const zelleRule = {
+      tagId: "zelle-tag",
+      payeePattern: "td zelle sent pamela kelly kin",
+      amountMin: 420,
+      amountMax: 420,
+      accountId: null,
+      accountIds: ["acct-mortgage-insurance"],
+    };
+    const payee = normalizePayee("TD ZELLE SENT 633500J02N81 Zelle PAMELA KELLY-KIN");
+
+    it("matches the real Zelle payee", () => {
+      expect(
+        matchTagRule([zelleRule], { normalizedPayee: payee, amount: 420, accountId: "acct-mortgage-insurance" })
+      ).toBe("zelle-tag");
+    });
+
+    it("still enforces amount and account", () => {
+      expect(
+        matchTagRule([zelleRule], { normalizedPayee: payee, amount: 421, accountId: "acct-mortgage-insurance" })
+      ).toBeNull();
+      expect(matchTagRule([zelleRule], { normalizedPayee: payee, amount: 420, accountId: "acct-other" })).toBeNull();
+    });
+
+    it("needs whole words in order", () => {
+      const out = (p: string) =>
+        matchTagRule([zelleRule], { normalizedPayee: normalizePayee(p), amount: 420, accountId: "acct-mortgage-insurance" });
+      expect(out("TD ZELLE SENT 1 Zelle PAMELA KELLY")).toBeNull(); // missing "kin"
+      expect(out("TD ZELLE SENT 1 Zelle KELLY-KIN PAMELA")).toBeNull(); // wrong order
+      expect(out("TD ZELLE SENT 1 Zelle PAMELA KELLY-KINGSLEY")).toBeNull(); // "kin" is not "kingsley"
+    });
+
+    it("ranks below a contains match for a competing rule", () => {
+      const contains = { tagId: "other-tag", payeePattern: "zelle pamela kelly kin", amountMin: null, amountMax: null, accountId: null };
+      expect(
+        matchTagRule([zelleRule, contains], { normalizedPayee: payee, amount: 420, accountId: "acct-x" })
+      ).toBe("other-tag");
+      expect(
+        matchTagRule([zelleRule, contains], { normalizedPayee: payee, amount: 420, accountId: "acct-mortgage-insurance" })
+      ).toBe("zelle-tag"); // 15 + 20 + 10 beats 25
+    });
+  });
 });

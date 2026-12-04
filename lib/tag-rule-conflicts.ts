@@ -1,4 +1,4 @@
-import { alnum } from "@/lib/tags";
+import { alnum, patternWordsInOrder } from "@/lib/tags";
 
 /**
  * Conflict detection between tag rules.
@@ -83,6 +83,9 @@ function patternRelation(a: string | null, b: string | null): PatternRelation {
   if (sa === sb) return "equal";
   if (sa === "" || sb === "") return "overlap";
   if (sa.includes(sb) || sb.includes(sa)) return "overlap";
+  // matchTagRule also matches a pattern's words in order with other words
+  // between them, so "zelle pamela" overlaps "td zelle sent pamela kelly kin".
+  if (patternWordsInOrder(a, b) || patternWordsInOrder(b, a)) return "overlap";
   return "none";
 }
 
