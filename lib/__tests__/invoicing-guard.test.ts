@@ -73,6 +73,8 @@ const PURE_FILES = [
   "lib/invoicing/stripe/flags.ts",
   // Benchtop time import
   "lib/invoicing/benchtop/time-lines.ts",
+  // Invoice reopen and re-issue
+  "lib/invoicing/revision.ts",
 ];
 const BUILD_FILES = [
   "lib/invoicing/gate-build.ts",
@@ -83,6 +85,7 @@ const BUILD_FILES = [
   "lib/invoicing/pdf-build.ts",
   "lib/invoicing/pay-build.ts",
   "lib/invoicing/benchtop-build.ts",
+  "lib/invoicing/revisions-build.ts",
 ];
 const STORE_FILES = ["lib/invoicing/store.ts", "lib/invoicing/tin-store.ts"];
 /** Phase 2 public surface (client view link, Stripe webhook, the token-gated public actions): in scope of the import and vocabulary guards. */
@@ -97,7 +100,7 @@ const ACTION_FILES = [
   "actions/invoice-links.ts",
   "actions/benchtop-time.ts",
 ];
-const MODEL_ACCESS = /\b(?:db|tx)\.(invoicingProfile|client|clientContact|reimbursableItem|billingDocument|billingLine|billingPayment|billingAllocation|billingEvent|billingAccessToken|stripeEvent)\b/;
+const MODEL_ACCESS = /\b(?:db|tx)\.(invoicingProfile|client|clientContact|reimbursableItem|billingDocument|billingLine|billingPayment|billingAllocation|billingEvent|billingAccessToken|stripeEvent|billingDocumentRevision)\b/;
 
 describe("the files exist", () => {
   it.each([...PURE_FILES, ...BUILD_FILES, ...STORE_FILES, ...ACTION_FILES, "prisma/migrations/20261014000000_invoicing_core/migration.sql"])("%s", (f) => {
@@ -140,13 +143,62 @@ describe("the store keeps its promises", () => {
     expect(deletes).toEqual(["billingLine.deleteMany("]);
     expect(store()).not.toMatch(/\.billingDocument\.(delete|deleteMany)|\.billingPayment\.(delete|deleteMany)/);
   });
-  it("the draft-lines function checks status = draft before it deletes, in the same transaction", () => {
+  it("the draft-lines function checks status = draft (or reopened, via its typed parameter) before it deletes, in the same transaction", () => {
     const src = store();
     const i = src.indexOf("async function replaceDraftLines");
     expect(i).toBeGreaterThan(-1);
     const body = src.slice(i, src.indexOf("\n}\n", i));
-    expect(body.indexOf('status: "draft"')).toBeGreaterThan(-1);
-    expect(body.indexOf('status: "draft"')).toBeLessThan(body.indexOf("deleteMany"));
+    // invoice-reopen-edit (deliberate update): the editable state is a parameter typed to exactly "draft" | "reopened", never issued / void
+    expect(body).toMatch(/editable: "draft" \| "reopened"\)/);
+    expect(body.indexOf("status: editable")).toBeGreaterThan(-1);
+    expect(body.indexOf("status: editable")).toBeLessThan(body.indexOf("deleteMany"));
+    expect(body).not.toMatch(/"issued"|"void"/);
+  });
+  it("BillingDocumentRevision is insert-only: no update, delete or upsert on it anywhere", () => {
+    for (const f of SOURCE_FILES) expect(noComments(read(f)), f).not.toMatch(/billingDocumentRevision\.(update|updateMany|delete|deleteMany|upsert)\(/);
+    expect([...store().matchAll(/billingDocumentRevision\.create\(/g)]).toHaveLength(1);
+  });
+  it("reopen saves the issued version and revokes every client link BEFORE the status flip, in ONE locked transaction", () => {
+    const src = store();
+    const i = src.indexOf("export async function reopenInvoice");
+    expect(i).toBeGreaterThan(-1);
+    const body = src.slice(i, src.indexOf("\n}\n", i));
+    expect(body).toMatch(/\$transaction\(/);
+    expect(body).toMatch(/FOR UPDATE/);
+    const flip = body.indexOf("billingDocument.updateMany");
+    expect(flip).toBeGreaterThan(-1);
+    expect(body.indexOf("billingDocumentRevision.create")).toBeGreaterThan(-1);
+    expect(body.indexOf("billingDocumentRevision.create")).toBeLessThan(flip);
+    expect(body.indexOf("billingAccessToken.updateMany")).toBeGreaterThan(-1);
+    expect(body.indexOf("billingAccessToken.updateMany")).toBeLessThan(flip);
+    expect(body.indexOf("FOR UPDATE")).toBeLessThan(body.indexOf("billingDocumentRevision.create"));
+  });
+  it("discard changes (restoreIssuedVersion) locks the row, never touches the counter / number, and adds no revision row", () => {
+    const src = store();
+    const i = src.indexOf("export async function restoreIssuedVersion");
+    expect(i).toBeGreaterThan(-1);
+    const body = src.slice(i, src.indexOf("\n}\n", i));
+    expect(body).toMatch(/FOR UPDATE/);
+    expect(body).toMatch(/\$transaction\(/);
+    expect(body).not.toMatch(/nextInvoiceNumber|InvoicingProfile|invoicingProfile|billingDocumentRevision\.create/);
+    expect(body).not.toMatch(/\bnumber:|displayNumber:|issuedAt:|sentAt:|sendCount:/);
+    const apply = src.slice(src.indexOf("async function applySnapshot"), src.indexOf("\n}\n", src.indexOf("async function applySnapshot")));
+    expect(apply).toMatch(/replaceDraftLines\(tx, entityId, documentId, lines, "reopened"\)/);
+    expect(apply).toMatch(/status: "reopened"/);
+  });
+  it("re-issue keeps the number: no counter, no number / displayNumber / issuedAt written, only a reopened invoice", () => {
+    const src = store();
+    const i = src.indexOf("export async function reissueInvoice");
+    expect(i).toBeGreaterThan(-1);
+    const body = src.slice(i, src.indexOf("\n}\n", i));
+    expect(body).toMatch(/FOR UPDATE/);
+    expect(body).not.toMatch(/nextInvoiceNumber|InvoicingProfile|invoicingProfile/);
+    const upd = body.slice(body.indexOf("billingDocument.updateMany"));
+    const call = upd.slice(0, upd.indexOf("});") + 3);
+    expect(call).toMatch(/status: "reopened"/);
+    const data = call.slice(call.indexOf("data:"));
+    expect(data).toMatch(/status: "issued"/);
+    expect(data).not.toMatch(/\bnumber:|displayNumber:|issuedAt:/);
   });
   it("BillingEvent is append-only: only create exists", () => {
     const src = store();
@@ -337,6 +389,39 @@ describe("Phase 2 migration is additive (ek-consulting-stripe-pay-link)", () => 
       .filter((l) => !l.trim().startsWith("--"))
       .join("\n");
     expect(core).not.toMatch(/stripe/i);
+  });
+});
+
+describe("invoice revisions migration is additive (invoice-reopen-edit)", () => {
+  const sql = () => read("prisma/migrations/20261207000000_invoice_revisions/migration.sql");
+  const code = () =>
+    sql()
+      .split("\n")
+      .filter((l) => !l.trim().startsWith("--"))
+      .join("\n")
+      .replace(/ON (DELETE|UPDATE) (CASCADE|RESTRICT|SET NULL)/g, "");
+  it("creates exactly one table, BillingDocumentRevision, and indexes / constrains only it", () => {
+    expect([...code().matchAll(/CREATE TABLE "(\w+)"/g)].map((m) => m[1])).toEqual(["BillingDocumentRevision"]);
+    for (const m of code().matchAll(/CREATE (?:UNIQUE )?INDEX "[^"]+" ON "(\w+)"/g)) expect(m[1]).toBe("BillingDocumentRevision");
+    for (const m of code().matchAll(/ALTER TABLE "(\w+)" (\w+)/g)) {
+      expect(m[1]).toBe("BillingDocumentRevision");
+      expect(m[2]).toBe("ADD");
+    }
+    expect([...code().matchAll(/ADD CONSTRAINT "(\w+)" FOREIGN KEY/g)].map((m) => m[1]).sort()).toEqual([
+      "BillingDocumentRevision_documentId_fkey",
+      "BillingDocumentRevision_entityId_fkey",
+      "BillingDocumentRevision_reopenedById_fkey",
+    ]);
+  });
+  it("has no DROP / DELETE / UPDATE / TRUNCATE / INSERT and no CHECK", () => {
+    expect(code()).not.toMatch(/\b(DROP|DELETE|UPDATE|TRUNCATE|INSERT)\b/i);
+    expect(code()).not.toMatch(/_chk|CHECK \(/);
+  });
+  it("is not applied by the coder (the header says so) and the earlier invoicing migrations do not mention it", () => {
+    expect(sql()).toMatch(/NOT applied by the coder/);
+    for (const f of ["20261014000000_invoicing_core", "20261023000000_invoicing_stripe", "20261031000000_benchtop_time"]) {
+      expect(read(`prisma/migrations/${f}/migration.sql`), f).not.toMatch(/BillingDocumentRevision/);
+    }
   });
 });
 

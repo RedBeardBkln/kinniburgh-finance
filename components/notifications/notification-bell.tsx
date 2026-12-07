@@ -33,6 +33,7 @@ const TYPE_ICONS: Record<string, React.ReactNode> = {
   cc_funding_shortfall: <Wallet className="h-4 w-4 text-orange-600 shrink-0" />,
   policy_expiry: <ShieldAlert className="h-4 w-4 text-cyan-600 shrink-0" />,
   large_spend: <Banknote className="h-4 w-4 text-fuchsia-500 shrink-0" />,
+  invoice_past_month: <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0" />,
 };
 
 function relativeTime(date: Date): string {

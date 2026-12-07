@@ -35,6 +35,12 @@ export const EVENT_KINDS = [
   "time_bill_failed",
   "time_unbilled",
   "time_unbill_failed",
+  // Reopen and re-issue an issued invoice under the same number (invoice-reopen-edit; ids, revision numbers, counts and cents only,
+  // never the owner's reason)
+  "reopened",
+  "reissued",
+  // "Discard changes": a reopened invoice put back as its saved issued version (owner answer Q6)
+  "restored",
 ] as const;
 export type EventKind = (typeof EVENT_KINDS)[number];
 

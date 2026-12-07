@@ -8,7 +8,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { InvoicingNav } from "@/components/invoicing/invoicing-nav";
 import { NeedsSetupNotice, NotMigratedNotice } from "@/components/invoicing/gate-notices";
 import { InvoiceActions } from "@/components/invoicing/invoice-actions";
-import { InvoiceEditor } from "@/components/invoicing/invoice-editor";
+import { InvoiceEditor, type ReopenedEditorInfo } from "@/components/invoicing/invoice-editor";
 import { SendInvoiceButton } from "@/components/invoicing/send-invoice";
 import { PaymentForm, PaymentsList } from "@/components/invoicing/payment-forms";
 import { loadClient, loadClients } from "@/lib/invoicing/clients-build";
@@ -30,7 +30,12 @@ import { OWNER_BANK_PENDING_UNREADABLE, type BankPendingState } from "@/lib/invo
 import { payLinkSendNote, payOnlineEligibility } from "@/lib/invoicing/stripe/eligibility";
 import { payEnvironment } from "@/lib/invoicing/stripe/pay-env";
 import { BenchtopSyncStatus } from "@/components/invoicing/benchtop-time";
-import { documentTimeEntryIds, pendingTimeSync } from "@/lib/invoicing/benchtop/time-lines";
+import { documentTimeEntryIds } from "@/lib/invoicing/benchtop/time-lines";
+import { InvoiceRevisions } from "@/components/invoicing/invoice-revisions";
+import { DiscardChangesButton, type ReopenInfo } from "@/components/invoicing/reopen-invoice";
+import { loadInvoiceRevisions, type InvoiceRevisions as LoadedRevisions, type RevisionView } from "@/lib/invoicing/revisions-build";
+import { benchtopSyncPlan, monthLabel, openCheckoutWindow, revisedSinceLastSend, revisionTimeEntryIds } from "@/lib/invoicing/revision";
+import type { InvoiceDetail } from "@/lib/invoicing/documents-build";
 
 // Rendering and e-mailing the PDF runs inside this page's server actions ("Save as final and send", "Send invoice").
 export const maxDuration = 30;
@@ -67,10 +72,32 @@ const EVENT_LABELS: Record<string, string> = {
   time_bill_failed: "Benchtop time could not be marked billed",
   time_unbilled: "Benchtop time marked unbilled",
   time_unbill_failed: "Benchtop time could not be marked unbilled",
+  reopened: "Reopened for editing",
+  reissued: "Re-issued",
+  restored: "Changes discarded",
 };
 
-function eventLabel(kind: string, data: Record<string, string | number | boolean | null>): string {
+/** The owner's reason of a revision, by revision id (joined from the revisions loader; the timeline itself never stores it). */
+type ReasonById = Map<string, string>;
+
+function eventLabel(kind: string, data: Record<string, string | number | boolean | null>, reasons: ReasonById, issuedDates: ReasonById): string {
   const base = EVENT_LABELS[kind] ?? kind;
+  const reason = typeof data.revisionId === "string" ? reasons.get(data.revisionId) : undefined;
+  const withReason = (t: string) => (reason ? `${t}. Reason: ${reason}` : t);
+  if (kind === "reopened") {
+    const was = typeof data.totalCents === "number" ? `, was ${formatCents(data.totalCents)}` : "";
+    return withReason(`${base}${typeof data.revision === "number" ? ` (revision ${data.revision}${was})` : ""}`);
+  }
+  if (kind === "reissued" && typeof data.oldTotalCents === "number" && typeof data.newTotalCents === "number") {
+    const past = typeof data.firstPastMonth === "string" ? `, changed an ended month (${monthLabel(data.firstPastMonth)}${typeof data.pastMonths === "number" && data.pastMonths > 1 ? ` and ${data.pastMonths - 1} more` : ""})` : "";
+    return withReason(`${base}: total ${formatCents(data.oldTotalCents)} -> ${formatCents(data.newTotalCents)}${past}`);
+  }
+  if (kind === "restored") {
+    const issuedOn = typeof data.revisionId === "string" ? issuedDates.get(data.revisionId) : undefined;
+    return `${base}: restored the version issued${issuedOn ? ` on ${issuedOn}` : ""}${typeof data.totalCents === "number" ? ` (${formatCents(data.totalCents)})` : ""}`;
+  }
+  if (kind === "voided" && data.fromReopened === true) return "Voided while reopened (the issued version was voided; the edits were discarded)";
+  if (kind === "edited" && data.reopened === true) return "Edited (reopened)";
   if (kind === "emailed") {
     const n = typeof data.recipientCount === "number" ? data.recipientCount : null;
     const resent = typeof data.sendNumber === "number" && data.sendNumber > 1;
@@ -95,7 +122,27 @@ const SEND_NOTICE: Record<string, { ok: boolean; text: string }> = {
     (Object.keys(SEND_FAILURE_MESSAGES) as SendFailureCategory[]).map((k) => [k, { ok: false, text: `Saved as final, but not e-mailed. ${SEND_FAILURE_MESSAGES[k]}` }])
   ),
   failed: { ok: false, text: "Saved as final, but the e-mail could not be sent. Use Send invoice to try again." },
+  // Re-issue of a reopened invoice (invoice-reopen-edit)
+  reissued: { ok: true, text: "Re-issued under the same number. Nothing was e-mailed." },
+  re_ok: { ok: true, text: "Re-issued and e-mailed." },
+  re_ok_nolink: { ok: true, text: "Re-issued and e-mailed, without a pay link: online payments are on but not set up (see Invoicing settings)." },
+  re_ok_bankpending: { ok: true, text: "Re-issued and e-mailed, without a pay link: a bank payment for this invoice is still processing." },
+  re_ok_nolinkcheck: { ok: true, text: "Re-issued and e-mailed, without a pay link: the bank payment status could not be checked." },
+  ...Object.fromEntries(
+    (Object.keys(SEND_FAILURE_MESSAGES) as SendFailureCategory[]).map((k) => [`re_${k}`, { ok: false, text: `Re-issued, but not e-mailed. ${SEND_FAILURE_MESSAGES[k]}` }])
+  ),
+  re_failed: { ok: false, text: "Re-issued, but the e-mail could not be sent. Use Send invoice to try again." },
 };
+
+/** Revisions, fail soft (the page renders without "Previous versions" while the migration is missing or the read fails). */
+async function revisionsOrNotSetUp(entityId: string, documentId: string): Promise<LoadedRevisions> {
+  try {
+    return await loadInvoiceRevisions(entityId, documentId);
+  } catch (err) {
+    console.error("Invoice revisions could not be read", err instanceof Error ? err.name : "UnknownError");
+    return { status: "not_set_up" };
+  }
+}
 export default async function InvoiceDetailPage({ params, searchParams }: PageProps) {
   const session = await auth();
   if (!session?.user?.id) redirect("/login" as Route);
@@ -120,7 +167,8 @@ export default async function InvoiceDetailPage({ params, searchParams }: PagePr
   const detail = await loadInvoiceDetail(ctx.entity.id, id, today);
   if (!detail) notFound();
 
-  if (detail.status === "draft" && ctx.owner.allowed) {
+  const editorFor = async (d: InvoiceDetail, reopened?: ReopenedEditorInfo) => {
+    if (ctx.status !== "ready") return null;
     const [clients, items, gl, costs, benchtop] = await Promise.all([
       loadClients(ctx.entity.id),
       loadItems(ctx.entity.id),
@@ -130,8 +178,7 @@ export default async function InvoiceDetailPage({ params, searchParams }: PagePr
     ]);
     const incomeAccounts = gl.filter((g) => g.type === "revenue");
     const services = incomeAccounts.find((g) => g.name.trim().toLowerCase() === "services") ?? null;
-    return shell(
-      "Draft invoice",
+    return (
       <InvoiceEditor
         slug={slug}
         clients={clients.map((c) => ({ id: c.id, name: c.name, defaultNetDays: c.defaultNetDays, defaultTaxable: c.defaultTaxable, recipients: invoiceRecipients(c.contacts), benchtopClientId: c.benchtopClientId, hourlyRateCents: c.hourlyRateCents }))}
@@ -151,19 +198,29 @@ export default async function InvoiceDetailPage({ params, searchParams }: PagePr
         }}
         canIssue={ctx.owner.allowed}
         setupMissing={ctx.profile.setupMissing}
-        initial={detail}
+        initial={d}
+        mode={reopened ? "reopened" : "draft"}
+        reopened={reopened}
       />
     );
-  }
+  };
 
-  const [openInvoices, clientPayments, client, pay, links, flags] = await Promise.all([
+  if (detail.status === "draft" && ctx.owner.allowed) return shell("Draft invoice", await editorFor(detail));
+
+  const [openInvoices, clientPayments, client, pay, links, flags, revisionsLoad] = await Promise.all([
     loadOpenInvoices(ctx.entity.id, detail.clientId),
     loadClientPayments(ctx.entity.id, detail.clientId),
     loadClient(ctx.entity.id, detail.clientId, { includeArchived: true }),
     loadPaySettings(ctx.entity.id),
     loadInvoiceLinks(ctx.entity.id, detail.id, new Date()),
     loadInvoiceStripeFlags(ctx.entity.id, detail.id),
+    revisionsOrNotSetUp(ctx.entity.id, detail.id),
   ]);
+  const revisions: RevisionView[] = revisionsLoad.status === "ok" ? revisionsLoad.revisions : [];
+  const reasons: ReasonById = new Map(revisions.map((r) => [r.id, r.reason]));
+  const issuedDates: ReasonById = new Map(revisions.flatMap((r) => (r.snapshot?.header.issueDate ? [[r.id, r.snapshot.header.issueDate] as [string, string]] : [])));
+  const latestRevision = revisions[revisions.length - 1] ?? null;
+  const issuedOn = latestRevision?.snapshot?.header.issueDate ?? null;
   // Online payments (Phase 2): what the next e-mail will carry, decided here on the server (booleans and fixed sentences only).
   const onlineOn = pay.status === "ok" && pay.stripePayEnabled;
   const payEnv = payEnvironment(process.env);
@@ -191,11 +248,164 @@ export default async function InvoiceDetailPage({ params, searchParams }: PagePr
   const activeApplications = detail.allocations.filter((a) => a.voidedAt === null);
   const voidBlockedReason = activeApplications.length > 0 ? "This invoice has payments applied. Remove those applications (or void the payments) first, then void the invoice." : null;
   const timeEntryIds = documentTimeEntryIds(detail.lines);
-  const timeSync = pendingTimeSync(detail.status, timeEntryIds.length, detail.events);
+  const snapshots = revisions.map((r) => r.snapshot);
+  const timeSteps = benchtopSyncPlan(detail.status, timeEntryIds, snapshots, detail.events);
+  const everTimeIds = [...new Set([...timeEntryIds, ...revisionTimeEntryIds(snapshots)])];
+  // Reopen (owner, issued invoice): every value the dialog shows is decided here; the action re-checks all of it.
+  let reopenInfo: ReopenInfo | null = null;
+  if (detail.status === "issued" && ctx.owner.allowed) {
+    const checkout = openCheckoutWindow(detail.events, new Date());
+    reopenInfo = {
+      displayNumber: detail.displayNumber ?? "",
+      updatedAt: detail.updatedAt,
+      liveLinkCount: links.status === "ok" ? links.liveCount : null,
+      appliedCents: detail.allocatedCents,
+      blockedReason:
+        revisionsLoad.status !== "ok"
+          ? "Reopening needs a database update that has not been applied yet."
+          : bankPendingFailed
+            ? "The bank payment status could not be read. Reload the page and try again."
+            : bankPending !== null
+              ? "A bank (ACH) payment for this invoice is still processing. Wait for Stripe's result (or use Stop waiting for this payment) first."
+              : null,
+      checkoutWarning: checkout
+        ? `The client opened an online payment page on ${formatNyDateTime(checkout.startedAt)}. It can still be paid until about ${formatNyDateTime(checkout.latestExpiry)}; such a payment would be kept as a deposit on account (flagged) for you to apply after re-issuing.`
+        : null,
+    };
+  }
+  const notReceivedYet = detail.status === "issued" && revisedSinceLastSend(detail.lastSentAt, detail.events);
+  const reopenedBanner =
+    detail.status === "reopened" ? (
+      <p className="rounded-md border border-yellow-200 bg-yellow-50 px-3 py-2 text-sm text-yellow-900">
+        Reopened for editing
+        {latestRevision ? ` (revision ${latestRevision.revision}, ${formatNyDateTime(latestRevision.createdAt)}): ${latestRevision.reason}` : ""}. Number {detail.displayNumber ?? ""} is
+        kept.{" "}
+        {ctx.owner.allowed
+          ? "It cannot be paid or e-mailed until you re-issue it (it can still be voided)."
+          : "The owner is editing this invoice; it cannot be paid until it is re-issued."}
+      </p>
+    ) : null;
+  const timeline = (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base">Timeline</CardTitle>
+      </CardHeader>
+      <CardContent>
+        <ul className="space-y-1 text-sm">
+          {detail.events.map((e) => (
+            <li key={e.id} className="flex justify-between gap-3">
+              <span>{eventLabel(e.kind, e.data, reasons, issuedDates)}</span>
+              <span className="shrink-0 text-xs text-muted-foreground">{formatNyDateTime(e.createdAt)}</span>
+            </li>
+          ))}
+        </ul>
+      </CardContent>
+    </Card>
+  );
+  const benchtopCard =
+    everTimeIds.length > 0 ? (
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base">Benchtop time</CardTitle>
+        </CardHeader>
+        <CardContent>
+          <BenchtopSyncStatus
+            slug={slug}
+            documentId={detail.id}
+            entryCount={timeEntryIds.length}
+            pending={timeSteps.map((t) => ({ direction: t.direction, failed: t.failed, count: t.entryIds.length }))}
+            canAct={ctx.owner.allowed}
+          />
+        </CardContent>
+      </Card>
+    ) : null;
   const stateVariant = detail.state === "paid" ? "success" : detail.state === "void" ? "secondary" : detail.overdue ? "destructive" : "outline";
 
+  const bankCard =
+    bankRows.length > 0 || bankPendingFailed ? (
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base">Bank payment processing</CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-2">
+          {bankPendingFailed ? (
+            <p className="text-sm text-muted-foreground">{OWNER_BANK_PENDING_UNREADABLE}</p>
+          ) : (
+            <>
+              <p className="text-xs text-muted-foreground">The client started a bank (ACH) payment. &quot;Pay online&quot; stays hidden for this invoice until Stripe reports the result.</p>
+              <BankPendingList slug={slug} rows={bankRows} canEdit={ctx.owner.allowed} showInvoice={false} />
+            </>
+          )}
+        </CardContent>
+      </Card>
+    ) : null;
+  const flagsCard =
+    flags.length > 0 ? (
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base">Needs your review</CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-2">
+          <p className="text-xs text-muted-foreground">Online payments that need a look. Nothing was reversed: decide what to do (for example apply a deposit on account), then mark it reviewed.</p>
+          <StripeFlagsList slug={slug} flags={flags} canEdit={ctx.owner.allowed} showInvoice={false} />
+        </CardContent>
+      </Card>
+    ) : null;
+  const previousVersions = <InvoiceRevisions revisions={revisions} showInternal={ctx.owner.allowed} />;
+
+  // The owner edits a reopened invoice in the editor (same number; Save changes / Re-issue / Re-issue and send).
+  if (detail.status === "reopened" && ctx.owner.allowed) {
+    return shell(
+      `Invoice ${detail.displayNumber ?? ""} (reopened)`,
+      <>
+        <div className="flex flex-wrap items-center gap-3">
+          <Badge variant="outline">{DISPLAY_STATE_LABELS[detail.state]}</Badge>
+          <Link className="text-sm text-primary underline" href={`/business/${slug}/clients/${detail.clientId}` as Route}>
+            {detail.clientName}
+          </Link>
+        </div>
+        {reopenedBanner}
+        <div className="flex flex-wrap items-start gap-2">
+          <InvoiceActions
+            slug={slug}
+            documentId={detail.id}
+            status={detail.status}
+            canEdit={ctx.owner.allowed}
+            voidBlockedReason={voidBlockedReason}
+            voidPrompt={`Void invoice ${detail.displayNumber ?? ""}? The version issued on ${issuedOn ?? "its issue date"} (total ${formatCents(latestRevision?.totalCents ?? detail.totalCents)}) is voided and your edits are discarded. The number is kept and never reused. Why is it being voided?`}
+          />
+          {latestRevision ? (
+            <DiscardChangesButton slug={slug} documentId={detail.id} displayNumber={detail.displayNumber ?? ""} updatedAt={detail.updatedAt} issuedOn={issuedOn ?? "its issue date"} issuedTotalCents={latestRevision.totalCents} />
+          ) : null}
+        </div>
+        {await editorFor(detail, {
+          displayNumber: detail.displayNumber ?? "",
+          appliedCents: detail.allocatedCents,
+          issuedIssueDate: issuedOn,
+          issuedTotalCents: latestRevision?.totalCents ?? null,
+          issuedDiscountCents: latestRevision?.snapshot?.header.discountCents ?? null,
+          currentMonth: toIsoDate(today).slice(0, 7),
+        })}
+        {benchtopCard}
+        {bankCard}
+        {flagsCard}
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">Payments</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-2">
+            <p className="text-xs text-muted-foreground">New payments can be recorded and applied again once the invoice is re-issued. Removing an application is allowed.</p>
+            <PaymentsList slug={slug} payments={related} openInvoices={openInvoices} canAct={ctx.owner.allowed} />
+          </CardContent>
+        </Card>
+        {previousVersions}
+        {timeline}
+      </>
+    );
+  }
+
   return shell(
-    detail.status === "draft" ? "Draft invoice" : `Invoice ${detail.displayNumber ?? ""}`,
+    detail.status === "draft" ? "Draft invoice" : detail.status === "reopened" ? `Invoice ${detail.displayNumber ?? ""} (reopened)` : `Invoice ${detail.displayNumber ?? ""}`,
     <>
       <div className="flex flex-wrap items-center gap-3">
         <Badge variant={stateVariant}>{DISPLAY_STATE_LABELS[detail.state]}</Badge>
@@ -206,6 +416,7 @@ export default async function InvoiceDetailPage({ params, searchParams }: PagePr
         </Link>
         {detail.state === "issued_unsent" ? <span className="text-xs text-muted-foreground">Final, not sent yet. Nothing is e-mailed until you click Send invoice.</span> : null}
       </div>
+      {reopenedBanner}
 
       {sendNotice ? (
         <p className={sendNotice.ok ? "rounded-md border border-green-200 bg-green-50 px-3 py-2 text-sm text-green-800" : "rounded-md border border-yellow-200 bg-yellow-50 px-3 py-2 text-sm text-yellow-900"}>{sendNotice.text}</p>
@@ -229,7 +440,9 @@ export default async function InvoiceDetailPage({ params, searchParams }: PagePr
         </p>
       ) : null}
 
-      <InvoiceActions slug={slug} documentId={detail.id} status={detail.status} canEdit={ctx.owner.allowed} voidBlockedReason={voidBlockedReason} />
+      {notReceivedYet ? <p className="text-xs text-muted-foreground">Re-issued after it was last sent: the client has not received this version yet.</p> : null}
+
+      <InvoiceActions slug={slug} documentId={detail.id} status={detail.status} canEdit={ctx.owner.allowed} voidBlockedReason={voidBlockedReason} reopen={reopenInfo} />
       {onlineOn && detail.status === "issued" ? (
         <p className="text-xs text-muted-foreground">Downloaded PDFs do not include the pay link. E-mailed copies do, and so does the PDF on the client&apos;s link page.</p>
       ) : null}
@@ -297,7 +510,7 @@ export default async function InvoiceDetailPage({ params, searchParams }: PagePr
               <dt>Total</dt>
               <dd>{formatCents(detail.totalCents)}</dd>
             </div>
-            {detail.status === "issued" ? (
+            {detail.status === "issued" || detail.status === "reopened" ? (
               <>
                 <div className="flex justify-between">
                   <dt>Applied</dt>
@@ -314,46 +527,9 @@ export default async function InvoiceDetailPage({ params, searchParams }: PagePr
         </CardContent>
       </Card>
 
-      {timeEntryIds.length > 0 ? (
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base">Benchtop time</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <BenchtopSyncStatus slug={slug} documentId={detail.id} entryCount={timeEntryIds.length} pending={timeSync} canAct={ctx.owner.allowed} />
-          </CardContent>
-        </Card>
-      ) : null}
-
-      {bankRows.length > 0 || bankPendingFailed ? (
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base">Bank payment processing</CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-2">
-            {bankPendingFailed ? (
-              <p className="text-sm text-muted-foreground">{OWNER_BANK_PENDING_UNREADABLE}</p>
-            ) : (
-              <>
-                <p className="text-xs text-muted-foreground">The client started a bank (ACH) payment. &quot;Pay online&quot; stays hidden for this invoice until Stripe reports the result.</p>
-                <BankPendingList slug={slug} rows={bankRows} canEdit={ctx.owner.allowed} showInvoice={false} />
-              </>
-            )}
-          </CardContent>
-        </Card>
-      ) : null}
-
-      {flags.length > 0 ? (
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base">Needs your review</CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-2">
-            <p className="text-xs text-muted-foreground">Online payments that need a look. Nothing was reversed: decide what to do (for example apply a deposit on account), then mark it reviewed.</p>
-            <StripeFlagsList slug={slug} flags={flags} canEdit={ctx.owner.allowed} showInvoice={false} />
-          </CardContent>
-        </Card>
-      ) : null}
+      {benchtopCard}
+      {bankCard}
+      {flagsCard}
 
       {detail.status === "issued" || (links.status === "ok" && links.links.length > 0) ? (
         <Card>
@@ -387,21 +563,19 @@ export default async function InvoiceDetailPage({ params, searchParams }: PagePr
         </Card>
       ) : null}
 
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base">Timeline</CardTitle>
-        </CardHeader>
-        <CardContent>
-          <ul className="space-y-1 text-sm">
-            {detail.events.map((e) => (
-              <li key={e.id} className="flex justify-between">
-                <span>{eventLabel(e.kind, e.data)}</span>
-                <span className="text-xs text-muted-foreground">{formatNyDateTime(e.createdAt)}</span>
-              </li>
-            ))}
-          </ul>
-        </CardContent>
-      </Card>
+      {detail.status === "reopened" ? (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">Payments</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <PaymentsList slug={slug} payments={related} openInvoices={openInvoices} canAct={ctx.owner.allowed} />
+          </CardContent>
+        </Card>
+      ) : null}
+
+      {previousVersions}
+      {timeline}
     </>
   );
 }

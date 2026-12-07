@@ -30,8 +30,11 @@ export interface PdfLine {
 }
 
 export interface PdfInput {
-  /** "draft" renders a DRAFT watermark and no number; "void" renders a diagonal VOID. */
-  status: "draft" | "issued" | "void";
+  /**
+   * "draft" renders a DRAFT watermark and no number; "reopened" (an issued invoice reopened for editing, owner answer Q3) renders its
+   * number AND the DRAFT watermark; "void" renders a diagonal VOID.
+   */
+  status: "draft" | "issued" | "reopened" | "void";
   displayNumber: string | null;
   title: string | null;
   poNumber: string | null;
@@ -457,6 +460,6 @@ export function buildPdfModel(input: PdfInput, measure: Measure, logoHeight = 0)
     notesLines,
     termsLines,
     footerLines,
-    watermark: input.status === "void" ? "VOID" : input.status === "draft" ? "DRAFT" : null,
+    watermark: input.status === "void" ? "VOID" : input.status === "draft" || input.status === "reopened" ? "DRAFT" : null,
   };
 }

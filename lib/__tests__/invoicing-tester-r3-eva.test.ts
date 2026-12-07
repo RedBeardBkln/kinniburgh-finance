@@ -138,6 +138,10 @@ const CALLS: Record<string, Call> = {
   // Phase 2 (ek-consulting-stripe-pay-link, deliberate update by the Coder): the online-payment owner actions are in the matrix too.
   markStripeFlagReviewed: (i) => invoices.markStripeFlagReviewed({ slug: SLUG, flagEventId: i.payment }),
   releaseBankPending: (i) => invoices.releaseBankPending({ slug: SLUG, pendingEventId: i.payment }),
+  // invoice-reopen-edit (deliberate update by the Coder): reopen and re-issue are owner-only too.
+  reopenInvoice: (i) => invoices.reopenInvoice({ slug: SLUG, documentId: i.invoice, expectedUpdatedAt: "2026-10-15T12:00:00.000Z", reason: "Client disputed a line" }),
+  reissueInvoice: (i) => invoices.reissueInvoice({ slug: SLUG, documentId: i.invoice, expectedUpdatedAt: "2026-10-15T12:00:00.000Z" }),
+  restoreIssuedVersion: (i) => invoices.restoreIssuedVersion({ slug: SLUG, documentId: i.invoice, expectedUpdatedAt: "2026-10-15T12:00:00.000Z" }),
   refreshStripeFee: (i) => pay.refreshStripeFee({ slug: SLUG, paymentId: i.payment }),
   searchPayoutCandidates: (i) => pay.searchPayoutCandidates({ slug: SLUG, paymentIds: [i.payment] }),
   linkPayoutDeposit: (i) => pay.linkPayoutDeposit({ slug: SLUG, depositTransactionId: i.deposit, paymentIds: [i.payment] }),
@@ -160,17 +164,17 @@ function exportedNamesFromSource(): string[] {
 }
 
 describe("independent Eva / stranger / anonymous refusal matrix", () => {
-  it("the call table covers exactly the exports read from the source (45), no more, no fewer", () => {
+  it("the call table covers exactly the exports read from the source (48), no more, no fewer", () => {
     const names = exportedNamesFromSource();
     expect(names.filter((n) => n.startsWith("NONFUNCTION_EXPORT"))).toEqual([]);
-    expect(names).toHaveLength(45);
+    expect(names).toHaveLength(48);
     expect([...names].sort()).toEqual(Object.keys(CALLS).sort());
   });
 
   it.each([
     ["Eva (real household user, not the owner)", EVA, NOT_INVOICING_OWNER_MESSAGE],
     ["a signed-in id that is in no user row", NOBODY, NOT_INVOICING_OWNER_MESSAGE],
-  ])("%s: all 45 actions refuse with the owner message, nothing changes, nothing leaks", async (_l, who, msg) => {
+  ])("%s: all 48 actions refuse with the owner message, nothing changes, nothing leaks", async (_l, who, msg) => {
     const ids = await build();
     const before = snapshot();
     asUser(who);

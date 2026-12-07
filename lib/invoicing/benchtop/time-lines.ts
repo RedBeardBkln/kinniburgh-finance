@@ -130,9 +130,41 @@ export function pendingTimeSync(
   const direction = status === "issued" ? "bill" : "unbill";
   const done = direction === "bill" ? "time_billed" : "time_unbilled";
   const fail = direction === "bill" ? "time_bill_failed" : "time_unbill_failed";
-  const latest = [...events].filter((e) => e.kind === done || e.kind === fail).sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+  // Only what happened since the invoice last became issued (a re-issue) or void counts: a sync of an earlier version says nothing
+  // about the time on this one (invoice-reopen-edit).
+  const since = sinceNewest(events, direction === "bill" ? "reissued" : "voided");
+  const latest = since.filter((e) => e.kind === done || e.kind === fail).sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
   if (latest?.kind === done) return null;
   return { direction, failed: latest?.kind === fail };
+}
+
+/** The events at or after the newest event of `anchor` (all of them when there is none). */
+function sinceNewest(events: { kind: string; createdAt: string }[], anchor: string): { kind: string; createdAt: string }[] {
+  const newest = events
+    .filter((e) => e.kind === anchor)
+    .map((e) => e.createdAt)
+    .sort()
+    .pop();
+  return newest ? events.filter((e) => e.createdAt >= newest) : [...events];
+}
+
+/**
+ * Invoice reopen and re-issue: entries that were on an earlier issued version but were removed in the revision must be marked unbilled
+ * in Benchtop. Pending for an issued invoice that has such entries until a "time_unbilled" row exists after the newest re-issue;
+ * `failed` when the newest unbill attempt since then failed. null = nothing to do. (On an issued invoice every unbill row comes from a
+ * revision, since void is terminal.)
+ */
+export function pendingRemovedUnbill(
+  status: string,
+  removedCount: number,
+  events: { kind: string; createdAt: string }[]
+): { direction: "unbill"; failed: boolean } | null {
+  if (status !== "issued" || removedCount === 0) return null;
+  if (!events.some((e) => e.kind === "reissued")) return null;
+  const since = sinceNewest(events, "reissued");
+  const latest = since.filter((e) => e.kind === "time_unbilled" || e.kind === "time_unbill_failed").sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+  if (latest?.kind === "time_unbilled") return null;
+  return { direction: "unbill", failed: latest?.kind === "time_unbill_failed" };
 }
 
 /** Every Benchtop entry id on the lines, once each. */

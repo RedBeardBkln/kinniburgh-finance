@@ -11,7 +11,7 @@ import { loadClients } from "@/lib/invoicing/clients-build";
 import { loadInvoiceRows } from "@/lib/invoicing/documents-build";
 import { loadInvoicingContext } from "@/lib/invoicing/gate-build";
 import { formatCents } from "@/lib/invoicing/money";
-import { nyToday } from "@/lib/invoicing/state";
+import { isOnBooks, nyToday } from "@/lib/invoicing/state";
 import { TableScroll } from "@/components/ui/table-scroll";
 
 interface PageProps {
@@ -42,7 +42,7 @@ export default async function ClientsPage({ params }: PageProps) {
 
   const [clients, invoices] = await Promise.all([loadClients(ctx.entity.id), loadInvoiceRows(ctx.entity.id, nyToday(new Date()))]);
   const balance = new Map<string, number>();
-  for (const i of invoices) if (i.status === "issued") balance.set(i.clientId, (balance.get(i.clientId) ?? 0) + i.balanceCents);
+  for (const i of invoices) if (isOnBooks(i.status)) balance.set(i.clientId, (balance.get(i.clientId) ?? 0) + i.balanceCents);
 
   return shell(
     <>

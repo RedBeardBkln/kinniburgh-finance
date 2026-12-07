@@ -5,7 +5,9 @@ import { z } from "zod";
 import { audit, sessionUser, todayNY, type ActionError } from "@/lib/invoicing/action-kit";
 import { BenchtopError, fetchBenchtopClients, fetchBenchtopEntries, looksLikeBenchtopKey } from "@/lib/invoicing/benchtop/client";
 import { syncInvoiceTime } from "@/lib/invoicing/benchtop/sync";
-import { documentTimeEntryIds, parseHourlyRate, pendingTimeSync, type BenchtopEntry } from "@/lib/invoicing/benchtop/time-lines";
+import { documentTimeEntryIds, parseHourlyRate, type BenchtopEntry } from "@/lib/invoicing/benchtop/time-lines";
+import { benchtopSyncPlan } from "@/lib/invoicing/revision";
+import { loadInvoiceRevisions } from "@/lib/invoicing/revisions-build";
 import { loadTimeEntriesInUse } from "@/lib/invoicing/benchtop-build";
 import { loadClient } from "@/lib/invoicing/clients-build";
 import { loadInvoiceDetail } from "@/lib/invoicing/documents-build";
@@ -136,7 +138,11 @@ export async function fetchBenchtopTime(input: z.input<typeof timeSchema>): Prom
 
 const syncSchema = z.object({ slug: slugSchema, documentId: uuid });
 
-/** Tries again to mark an issued invoice's Benchtop time billed (or a void invoice's unbilled). */
+/**
+ * Tries again to mark an issued invoice's Benchtop time billed (or a void invoice's unbilled). For an invoice that was reopened and
+ * re-issued, the entries removed in the revision are first marked unbilled (invoice-reopen-edit); a void invoice unbills every entry that
+ * was ever on it.
+ */
 export async function syncBenchtopTime(input: z.input<typeof syncSchema>): Promise<{ success: true; note: string | null } | ActionError> {
   const user = await requireAuth();
   const parsed = syncSchema.safeParse(input);
@@ -147,12 +153,21 @@ export async function syncBenchtopTime(input: z.input<typeof syncSchema>): Promi
     await requireInvoicingOwner(user.id, entity.name);
     const detail = await loadInvoiceDetail(entity.id, documentId, todayNY());
     if (!detail || !detail.displayNumber) return { error: "That invoice was not found." };
-    const entryIds = documentTimeEntryIds(detail.lines);
-    const pending = pendingTimeSync(detail.status, entryIds.length, detail.events);
-    if (!pending) return { success: true, note: null };
-    const r = await syncInvoiceTime({ entityId: entity.id, userId: user.id, documentId, direction: pending.direction, invoiceRef: detail.displayNumber, entryIds });
+    const revisions = await loadInvoiceRevisions(entity.id, documentId);
+    const snapshots = revisions.status === "ok" ? revisions.revisions.map((r) => r.snapshot) : [];
+    const steps = benchtopSyncPlan(detail.status, documentTimeEntryIds(detail.lines), snapshots, detail.events);
+    if (steps.length === 0) return { success: true, note: null };
+    const notes: string[] = [];
+    for (const step of steps) {
+      const r = await syncInvoiceTime({ entityId: entity.id, userId: user.id, documentId, direction: step.direction, invoiceRef: detail.displayNumber, entryIds: step.entryIds });
+      if (!r.ok) {
+        revalidatePath(`/business/${slug}/invoices/${documentId}`);
+        return { error: r.error };
+      }
+      if (r.note) notes.push(r.note);
+    }
     revalidatePath(`/business/${slug}/invoices/${documentId}`);
-    return r.ok ? { success: true, note: r.note } : { error: r.error };
+    return { success: true, note: notes.length > 0 ? notes.join(" ") : null };
   } catch (err) {
     return { error: messageFor(err) };
   }

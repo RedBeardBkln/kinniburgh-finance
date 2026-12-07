@@ -81,6 +81,11 @@ describe("page model", () => {
     const draft = buildPdfModel(input({ status: "draft", displayNumber: null }), measure);
     expect(draft.watermark).toBe("DRAFT");
     expect(draft.headerRight[0]!.value).toBe("DRAFT");
+    // invoice-reopen-edit (owner answer Q3, plan A.1.1): a reopened invoice prints its number AND the DRAFT watermark
+    const reopened = buildPdfModel(input({ status: "reopened", displayNumber: "3105" }), measure);
+    expect(reopened.watermark).toBe("DRAFT");
+    expect(reopened.headerRight[0]!.value).toBe("3105");
+    expect(buildPdfModel(input({ status: "issued", displayNumber: "3105" }), measure).watermark).toBeNull();
     expect(buildPdfModel(input(), measure).watermark).toBeNull();
   });
   it("payment block: mailing address and payee whenever set; bank lines only when supplied", () => {

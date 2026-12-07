@@ -142,3 +142,10 @@ export const INVALID_LINK_MESSAGE = "This link is no longer valid. Please contac
 export const BANK_PENDING_CAP_BUSINESS_DAYS = 10;
 /** Shown next to "Pay online" on the client's page and under the e-mail's pay link (owner request 2026-10-23). Never a fee or surcharge. */
 export const ACH_PREFERRED_TEXT = "Bank transfer (ACH) is preferred.";
+
+// ── Reopen and re-issue an issued invoice (.claude/pipeline/invoice-reopen-edit/01-plan.md) ──
+
+/** Reopen before the migration 20261207000000_invoice_revisions is applied (the snapshot table does not exist yet). */
+export const REOPEN_NEEDS_DB_UPDATE = "Reopening needs a database update that has not been applied yet. Nothing was changed.";
+/** The reason the owner types when reopening (kept with the saved copy of the issued version; never shown to the client). */
+export const MAX_REOPEN_REASON = 200;

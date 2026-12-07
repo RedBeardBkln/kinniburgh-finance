@@ -7,7 +7,7 @@ export interface ArInvoice {
   id: string;
   clientId: string;
   displayNumber: string | null;
-  status: string; // draft | issued | void
+  status: string; // draft | issued | reopened | void (a reopened invoice is live at its current figures; invoice-reopen-edit)
   issueDate: Date | null;
   dueDate: Date | null;
   totalCents: number;

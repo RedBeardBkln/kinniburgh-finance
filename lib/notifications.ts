@@ -107,6 +107,46 @@ async function createNotification(opts: {
   });
 }
 
+// ── Invoice re-issue changed a month that has ended (invoice-reopen-edit, plan Addendum A.3) ──
+
+/**
+ * Tells the owner who re-issued an EK Consulting invoice that the revision changed the figures of a month before the current New York
+ * month (allowed, never blocked: nothing in this codebase closes a month). In-app + push, the same path as the other alerts. The text
+ * carries only the invoice number and month names (no client name, amount or reason). Honors `notificationPrefs.invoice_past_month.enabled
+ * === false`. The caller (actions/invoices.ts#reissueInvoice) runs it after the re-issue committed and ignores its failure.
+ */
+export async function notifyInvoicePastMonthChange(opts: {
+  entityId: string;
+  userId: string;
+  documentId: string;
+  revision: number;
+  title: string;
+  body: string;
+  months: string[];
+  url: string;
+}): Promise<boolean> {
+  if (opts.months.length === 0) return false;
+  const user = await db.user.findUnique({ where: { id: opts.userId }, select: { id: true, notificationPrefs: true } });
+  if (!user) return false;
+  const prefs = (user.notificationPrefs ?? {}) as Record<string, unknown>;
+  const p = prefs["invoice_past_month"] as { enabled?: boolean } | undefined;
+  if (p?.enabled === false) return false;
+  await createNotification({
+    type: "invoice_past_month",
+    entityId: opts.entityId,
+    payload: {
+      title: opts.title,
+      body: opts.body,
+      url: opts.url,
+      documentId: opts.documentId,
+      months: opts.months,
+      scopeKey: `invoice-past-month:${opts.documentId}:${opts.revision}`,
+    },
+    userIds: [user.id],
+  });
+  return true;
+}
+
 // ── Check: Budget overspend ───────────────────────────────────────────────────
 
 export async function checkBudgetOverspend(period: string): Promise<number> {

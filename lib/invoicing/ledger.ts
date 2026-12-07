@@ -27,7 +27,7 @@ export interface LedgerEntry {
 export interface LedgerDoc {
   id: string;
   kind: "invoice";
-  status: string; // draft | issued | void
+  status: string; // draft | issued | reopened | void (a reopened invoice is live at its current figures; invoice-reopen-edit)
   issueDate: Date | null;
   voidedAt: Date | null;
   totalCents: number;

@@ -11,7 +11,7 @@ import { loadInvoicePdfSource } from "@/lib/invoicing/pdf-build";
 import { renderInvoicePdf } from "@/lib/invoicing/pdf/render";
 import { sendEmail } from "@/lib/resend";
 import { emailFailureCode } from "@/lib/email-failure";
-import { MAX_LIVE_LINKS_PER_INVOICE, MAX_SHORT } from "@/lib/invoicing/constants";
+import { MAX_LIVE_LINKS_PER_INVOICE, MAX_REOPEN_REASON, MAX_SHORT } from "@/lib/invoicing/constants";
 import { loadInvoiceDetail } from "@/lib/invoicing/documents-build";
 import { CHANGED_IN_OTHER_TAB, InvoicingRefusal, userMessageFor } from "@/lib/invoicing/errors";
 import { requireInvoicingEntity, requireInvoicingOwner } from "@/lib/invoicing/gate-build";
@@ -20,9 +20,14 @@ import { invoiceLinkUrl, mintInvoiceToken, tokenExpiry } from "@/lib/invoicing/a
 import { loadBankPendingFor, loadPaySettings, type PaySettings } from "@/lib/invoicing/pay-build";
 import { payOnlineEligibility } from "@/lib/invoicing/stripe/eligibility";
 import { payEnvironment } from "@/lib/invoicing/stripe/pay-env";
-import { cleanText, parseCalendarDate, validateDraft, type DraftInput } from "@/lib/invoicing/validate";
+import { cleanText, parseCalendarDate, toIsoDate, validateDraft, type DraftInput } from "@/lib/invoicing/validate";
 import { documentTimeEntryIds } from "@/lib/invoicing/benchtop/time-lines";
 import { syncInvoiceTime } from "@/lib/invoicing/benchtop/sync";
+import { loadInvoiceRevisions } from "@/lib/invoicing/revisions-build";
+import { pastMonthChanges, pastMonthNotice, removedTimeEntryIds, revisionTimeEntryIds, snapshotLedgerDoc } from "@/lib/invoicing/revision";
+import type { LedgerDoc } from "@/lib/invoicing/ledger";
+import { notifyInvoicePastMonthChange } from "@/lib/notifications";
+import { canReopenInvoice } from "@/lib/invoicing/state";
 
 // Invoice drafts, issue, void, duplicate (plan task 1.7) and e-mail delivery (task 1.10: an invoice is e-mailed ONLY when the owner
 // clicks Send / Resend or "Save as final and send"; nothing sends on issue, on a schedule or from a cron). Every export starts with `await requireAuth();` (a test pins it), then
@@ -32,7 +37,11 @@ import { syncInvoiceTime } from "@/lib/invoicing/benchtop/sync";
 // Totals: the browser shows live totals from lib/invoicing/money.ts, but nothing the browser computed is trusted. Every save
 // recomputes with the same module; issuing re-validates the stored draft in strict mode and refuses if the recomputed totals differ
 // from the stored ones. The number is taken and the status flipped in ONE transaction (lib/invoicing/store.ts#issueInvoice).
-// Issued and void documents are read-only: this file has no path that edits their lines or amounts.
+// Issued and void documents are not edited in place. An ISSUED invoice can be reopened (`reopenInvoice`, owner request 2026-12-07: a
+// dispute or a negotiated lower amount): its issued version is saved to BillingDocumentRevision and every client link is revoked in the
+// same transaction, it is then edited through `saveDraft` like a draft (status "reopened": not payable, not sendable, not linkable, not
+// archivable; it CAN be voided, owner answer Q10) and re-issued under the SAME number (`reissueInvoice`; never below what is already
+// applied). Void is final.
 
 async function requireAuth(): Promise<{ id: string; name: string | null }> {
   return sessionUser();
@@ -54,6 +63,9 @@ const line = z.object({
   markupBps: z.number().int().nullish(),
   costTransactionId: z.string().max(40).nullish(),
   receiptId: z.string().max(40).nullish(),
+  // Benchtop time entry ids the line bills (imported in the editor). Without this key zod strips them and the ids were never saved
+  // (found in invoice-reopen-edit); validateDraft checks the shape (uuids) and the per-line / per-invoice caps.
+  timeEntryIds: z.array(z.string().max(40)).max(500).nullish(),
 });
 const draftSchema = z.object({
   clientId: z.string().max(40),
@@ -167,8 +179,9 @@ export async function issueInvoice(input: z.input<typeof issueSchema>): Promise<
 const voidSchema = z.object({ slug: slugSchema, documentId: z.string().uuid(), reason: z.string().max(400) });
 
 /**
- * Voids an issued invoice (owner only). Allowed only when no payment is applied to it. The row and its number are kept
- * (numbers are never reused); the derived books reverse it on the void date.
+ * Voids an issued or reopened invoice (owner only). Allowed only when no payment is applied to it. The row and its number are kept
+ * (numbers are never reused); the derived books reverse it on the void date. A REOPENED invoice is voided as the version that was
+ * issued: its edits are discarded in the same transaction (owner answer Q10, plan Addendum A.1.2).
  */
 export async function voidInvoice(input: z.input<typeof voidSchema>): Promise<{ success: true } | ActionError> {
   const user = await requireAuth();
@@ -180,12 +193,14 @@ export async function voidInvoice(input: z.input<typeof voidSchema>): Promise<{ 
     await requireInvoicingOwner(user.id, entity.name);
     const reason = cleanText(parsed.data.reason, { label: "Reason", max: MAX_SHORT, required: true, noAccountNumbers: true });
     if (!reason.ok) return { error: reason.error };
-    await store.voidInvoice({ entityId: entity.id, userId: user.id, documentId, reason: reason.value ?? "" });
-    await audit(user.id, "invoicing_invoice_void", { entityId: entity.id, documentId });
-    // Its Benchtop time is unbilled there again, so it can go on a new invoice
+    const voidedFrom = await store.voidInvoice({ entityId: entity.id, userId: user.id, documentId, reason: reason.value ?? "" });
+    await audit(user.id, "invoicing_invoice_void", { entityId: entity.id, documentId, fromReopened: voidedFrom.fromReopened });
+    // Its Benchtop time is unbilled there again, so it can go on a new invoice: every entry that was ever on it (earlier issued versions
+    // included; Benchtop only unbills entries still billed on this number)
     const voided = await loadInvoiceDetail(entity.id, documentId, todayNY());
     if (voided?.displayNumber) {
-      await syncInvoiceTime({ entityId: entity.id, userId: user.id, documentId, direction: "unbill", invoiceRef: voided.displayNumber, entryIds: documentTimeEntryIds(voided.lines) });
+      const entryIds = [...new Set([...documentTimeEntryIds(voided.lines), ...(await everRevisedTimeIds(entity.id, documentId))])];
+      await syncInvoiceTime({ entityId: entity.id, userId: user.id, documentId, direction: "unbill", invoiceRef: voided.displayNumber, entryIds });
     }
     pages(slug, documentId);
     return { success: true };
@@ -207,6 +222,8 @@ export async function archiveDraft(input: z.input<typeof archiveSchema>): Promis
     await requireInvoicingOwner(user.id, entity.name);
     const stamp = parseStamp(parsed.data.expectedUpdatedAt);
     if (!stamp) return { error: CHANGED_IN_OTHER_TAB };
+    const current = await loadInvoiceDetail(entity.id, documentId, todayNY());
+    if (current?.status === "reopened") return { error: "A reopened invoice cannot be archived. Re-issue it (it keeps its number)." };
     await store.archiveDraft({ entityId: entity.id, userId: user.id, documentId, expectedUpdatedAt: stamp });
     await audit(user.id, "invoicing_draft_archive", { entityId: entity.id, documentId });
     pages(slug);
@@ -243,6 +260,194 @@ export async function duplicateInvoice(input: z.input<typeof duplicateSchema>): 
   }
 }
 
+/** Every Benchtop entry id that was on an earlier issued version of the invoice (empty when the revisions cannot be read). */
+async function everRevisedTimeIds(entityId: string, documentId: string): Promise<string[]> {
+  try {
+    const revs = await loadInvoiceRevisions(entityId, documentId);
+    return revs.status === "ok" ? revisionTimeEntryIds(revs.revisions.map((r) => r.snapshot)) : [];
+  } catch (err) {
+    console.error("Invoice revisions could not be read", err instanceof Error ? err.name : "UnknownError");
+    return [];
+  }
+}
+
+const reopenSchema = z.object({ slug: slugSchema, documentId: z.string().uuid(), expectedUpdatedAt: z.string().max(40), reason: z.string().max(400) });
+
+/**
+ * Reopens an ISSUED invoice for editing (owner only; owner request 2026-12-07). In ONE transaction (lib/invoicing/store.ts#reopenInvoice):
+ * the issued version is saved as a revision, EVERY client link of the invoice is revoked, and the status becomes "reopened" (same
+ * number). Refused while a bank (ACH) payment for it is still processing, and (fail closed) when that cannot be checked. The reason is
+ * required, kept only with the saved copy, and never written to the audit log or the timeline.
+ */
+export async function reopenInvoice(input: z.input<typeof reopenSchema>): Promise<{ success: true; revision: number; linksRevoked: number } | ActionError> {
+  const user = await requireAuth();
+  const parsed = reopenSchema.safeParse(input);
+  if (!parsed.success) return { error: "Invalid request." };
+  const { slug, documentId } = parsed.data;
+  try {
+    const { entity, profile } = await requireInvoicingEntity(slug);
+    await requireInvoicingOwner(user.id, entity.name);
+    const reason = cleanText(parsed.data.reason, { label: "Reason", max: MAX_REOPEN_REASON, required: true, noAccountNumbers: true });
+    if (!reason.ok) return { error: reason.error };
+    const stamp = parseStamp(parsed.data.expectedUpdatedAt);
+    if (!stamp) return { error: CHANGED_IN_OTHER_TAB };
+    const today = todayNY();
+    const detail = await loadInvoiceDetail(entity.id, documentId, today);
+    if (!detail) throw new InvoicingRefusal("That invoice was not found.");
+    const ck = canReopenInvoice(detail.status);
+    if (!ck.ok) return { error: ck.error };
+    // A bank (ACH) payment still processing: reopening would let the owner lower the total under a payment that is about to land.
+    // Fail closed when the status cannot be read.
+    try {
+      if ((await loadBankPendingFor(entity.id, documentId, payEnvironment(process.env).mode, today)) !== null) {
+        return { error: "A bank (ACH) payment for this invoice is still processing. Wait for Stripe's result (or use Stop waiting for this payment) before reopening." };
+      }
+    } catch (err) {
+      console.error("Bank payment status could not be read", err instanceof Error ? err.name : "UnknownError");
+      return { error: "The bank payment status could not be read, so the invoice was not reopened. Try again." };
+    }
+    const r = await store.reopenInvoice({
+      entityId: entity.id,
+      userId: user.id,
+      documentId,
+      expectedUpdatedAt: stamp,
+      reason: reason.value ?? "",
+      termsLabel: profile.termsLabel,
+      now: new Date(),
+    });
+    await audit(user.id, "invoicing_invoice_reopen", { entityId: entity.id, documentId, revisionId: r.revisionId, revision: r.revision, linksRevoked: r.linksRevoked });
+    pages(slug, documentId);
+    return { success: true, revision: r.revision, linksRevoked: r.linksRevoked };
+  } catch (err) {
+    return { error: userMessageFor(err) };
+  }
+}
+
+const reissueSchema = z.object({ slug: slugSchema, documentId: z.string().uuid(), expectedUpdatedAt: z.string().max(40) });
+
+/**
+ * Re-issues a REOPENED invoice under the SAME number (owner only): re-validates what is STORED in strict mode (as issuing does), checks
+ * the stored totals equal the recomputed ones, then flips it back to issued in one transaction, refusing a total below what is already
+ * applied. Nothing is e-mailed (the editor's "Re-issue and send" calls sendInvoice afterwards, on the owner's click). Benchtop: entries
+ * removed in the revision are marked unbilled and the current ones billed (a failure is on the timeline, never undoes the re-issue).
+ */
+export async function reissueInvoice(input: z.input<typeof reissueSchema>): Promise<{ success: true; displayNumber: string; timeNote: string | null } | ActionError> {
+  const user = await requireAuth();
+  const parsed = reissueSchema.safeParse(input);
+  if (!parsed.success) return { error: "Invalid request." };
+  const { slug, documentId, expectedUpdatedAt } = parsed.data;
+  try {
+    const { entity, profile } = await requireInvoicingEntity(slug);
+    await requireInvoicingOwner(user.id, entity.name);
+    if (!profile.setupComplete) return { error: `Invoices cannot be issued yet: ${profile.setupMissing.join(" and ")} ${profile.setupMissing.length === 1 ? "is" : "are"} not set. Open settings.` };
+    const goLive = parseCalendarDate(profile.goLiveOn);
+    const stamp = parseStamp(expectedUpdatedAt);
+    if (!goLive || !stamp) return { error: CHANGED_IN_OTHER_TAB };
+    const today = todayNY();
+    const detail = await loadInvoiceDetail(entity.id, documentId, today);
+    if (!detail || detail.status !== "reopened") return { error: CHANGED_IN_OTHER_TAB };
+    if (detail.updatedAt !== stamp.toISOString()) return { error: CHANGED_IN_OTHER_TAB };
+    // A re-issue never silently re-dates the invoice to today.
+    if (!detail.issueDate) return { error: "Choose an issue date." };
+    const checked = validateDraft(detailToDraftInput(detail), { today, goLiveOn: goLive, forIssue: true });
+    if (!checked.ok) return { error: checked.error };
+    if (checked.value.totals.totalCents !== detail.totalCents || checked.value.totals.subtotalCents !== detail.subtotalCents || checked.value.totals.discountCents !== detail.discountCents) {
+      return { error: "The saved totals do not match the recalculated totals. Open the invoice, save it again and retry." };
+    }
+    const issueDate = checked.value.issueDate;
+    if (!issueDate) return { error: "Choose an issue date." };
+    const glCodeIds = checked.value.lines.map((l) => l.glCodeId).filter((x): x is string => x !== null);
+    // Q7 (plan Addendum A.3): which months BEFORE the current New York month this re-issue changes, compared with the latest issued
+    // version (allowed; the owner is notified after the commit). Unreadable revisions = no comparison, no notification.
+    const snapshots = await revisionSnapshotsOrEmpty(entity.id, documentId);
+    const latestSnap = snapshots[snapshots.length - 1] ?? null;
+    const after: LedgerDoc = {
+      id: documentId,
+      kind: "invoice",
+      status: "issued",
+      issueDate,
+      voidedAt: null,
+      totalCents: detail.totalCents,
+      discountCents: detail.discountCents,
+      lines: detail.lines.map((l) => ({ glCodeId: l.glCodeId, lineTotalCents: l.lineTotalCents })),
+    };
+    const pastMonths = latestSnap ? pastMonthChanges(snapshotLedgerDoc(documentId, latestSnap), after, toIsoDate(today).slice(0, 7)) : [];
+    const done = await store.reissueInvoice({
+      entityId: entity.id,
+      userId: user.id,
+      documentId,
+      expectedUpdatedAt: stamp,
+      issueDate,
+      netDays: checked.value.netDays ?? profile.defaultNetDays,
+      glCodeIds,
+      pastMonths,
+    });
+    await audit(user.id, "invoicing_invoice_reissue", { entityId: entity.id, documentId, revision: done.revision, lineCount: checked.value.lines.length, pastMonths: pastMonths.length });
+    if (pastMonths.length > 0) {
+      try {
+        const notice = pastMonthNotice(done.displayNumber, pastMonths);
+        await notifyInvoicePastMonthChange({ entityId: entity.id, userId: user.id, documentId, revision: done.revision, ...notice, months: pastMonths, url: `/business/${slug}/invoices/${documentId}` });
+      } catch (err) {
+        console.error("Invoice ended-month notification failed", err instanceof Error ? err.name : "UnknownError");
+      }
+    }
+    // Benchtop: time removed in the revision is unbilled (only entries still billed on this number), then the current time is billed
+    // (idempotent; picks up added entries). Failures are recorded on the timeline and the invoice page offers "Update Benchtop now".
+    const currentIds = documentTimeEntryIds(detail.lines);
+    const removed = removedTimeEntryIds(snapshots, currentIds);
+    const notes: string[] = [];
+    if (removed.length > 0) {
+      const u = await syncInvoiceTime({ entityId: entity.id, userId: user.id, documentId, direction: "unbill", invoiceRef: done.displayNumber, entryIds: removed });
+      if (!u.ok) notes.push(u.error);
+      else if (u.note) notes.push(u.note);
+    }
+    const b = await syncInvoiceTime({ entityId: entity.id, userId: user.id, documentId, direction: "bill", invoiceRef: done.displayNumber, entryIds: currentIds });
+    if (!b.ok) notes.push(b.error);
+    else if (b.note) notes.push(b.note);
+    pages(slug, documentId);
+    return { success: true, displayNumber: done.displayNumber, timeNote: notes.length > 0 ? notes.join(" ") : null };
+  } catch (err) {
+    return { error: userMessageFor(err) };
+  }
+}
+
+const restoreSchema = z.object({ slug: slugSchema, documentId: z.string().uuid(), expectedUpdatedAt: z.string().max(40) });
+
+/**
+ * "Discard changes" on a REOPENED invoice (owner only; owner answer Q6, plan Addendum A.2): puts it back exactly as its latest saved
+ * issued version and makes it final again under the same number. Client links stay revoked (send it again or make a new link); nothing is
+ * e-mailed and Benchtop is not called.
+ */
+export async function restoreIssuedVersion(input: z.input<typeof restoreSchema>): Promise<{ success: true; revision: number } | ActionError> {
+  const user = await requireAuth();
+  const parsed = restoreSchema.safeParse(input);
+  if (!parsed.success) return { error: "Invalid request." };
+  const { slug, documentId } = parsed.data;
+  try {
+    const { entity } = await requireInvoicingEntity(slug);
+    await requireInvoicingOwner(user.id, entity.name);
+    const stamp = parseStamp(parsed.data.expectedUpdatedAt);
+    if (!stamp) return { error: CHANGED_IN_OTHER_TAB };
+    const r = await store.restoreIssuedVersion({ entityId: entity.id, userId: user.id, documentId, expectedUpdatedAt: stamp });
+    await audit(user.id, "invoicing_invoice_restore", { entityId: entity.id, documentId, revision: r.revision });
+    pages(slug, documentId);
+    return { success: true, revision: r.revision };
+  } catch (err) {
+    return { error: userMessageFor(err) };
+  }
+}
+
+/** The saved issued versions' snapshots (empty when they cannot be read; the invoice page then offers the Benchtop retry). */
+async function revisionSnapshotsOrEmpty(entityId: string, documentId: string) {
+  try {
+    const revs = await loadInvoiceRevisions(entityId, documentId);
+    return revs.status === "ok" ? revs.revisions.map((r) => r.snapshot) : [];
+  } catch (err) {
+    console.error("Invoice revisions could not be read", err instanceof Error ? err.name : "UnknownError");
+    return [];
+  }
+}
+
 const sendSchema = z.object({ slug: slugSchema, documentId: z.string().uuid(), requestKey: z.string().uuid() });
 
 /** Whether the e-mail carried the client's view-and-pay link (Phase 2). */
@@ -269,7 +474,16 @@ export async function sendInvoice(
     await requireInvoicingOwner(user.id, entity.name);
     const detail = await loadInvoiceDetail(entity.id, documentId, todayNY());
     if (!detail) throw new InvoicingRefusal("That invoice was not found.");
-    if (detail.status !== "issued") return { error: detail.status === "void" ? "A voided invoice cannot be e-mailed." : "Only a final (issued) invoice can be e-mailed. Save it as final first." };
+    if (detail.status !== "issued") {
+      return {
+        error:
+          detail.status === "void"
+            ? "A voided invoice cannot be e-mailed."
+            : detail.status === "reopened"
+              ? "This invoice is reopened for editing. Re-issue it before e-mailing."
+              : "Only a final (issued) invoice can be e-mailed. Save it as final first.",
+      };
+    }
     const client = await loadClient(entity.id, detail.clientId, { includeArchived: true });
     const to = client ? invoiceRecipients(client.contacts) : [];
     if (to.length === 0) return { error: SEND_FAILURE_MESSAGES.no_recipients, sendFailure: "no_recipients" };

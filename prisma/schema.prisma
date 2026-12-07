@@ -55,6 +55,7 @@ model User {
   billingPaymentsCreated     BillingPayment[]    @relation("BillingPaymentCreator")
   billingAllocationsCreated  BillingAllocation[] @relation("BillingAllocationCreator")
   billingAccessTokensCreated BillingAccessToken[] @relation("BillingAccessTokenCreator")
+  billingRevisionsReopened   BillingDocumentRevision[] @relation("BillingDocumentRevisionReopener")
   advisorConversations       AdvisorConversation[] @relation("AdvisorConversationOwner")
   advisorMemoriesAuthored    AdvisorMemory[]     @relation("AdvisorMemoryAuthor")
   advisorUsages              AdvisorUsage[]      @relation("AdvisorUsageUser")
@@ -136,6 +137,7 @@ model Entity {
   billingAllocations BillingAllocation[]
   billingEvents      BillingEvent[]
   billingAccessTokens BillingAccessToken[]
+  billingDocumentRevisions BillingDocumentRevision[]
 }
 
 model Institution {
@@ -1431,7 +1433,7 @@ model BillingDocument {
   entityId         String
   kind             String    // invoice | quote
   clientId         String
-  status           String    // invoice: draft | issued | void ; quote: draft | sent | accepted | declined | void | converted
+  status           String    // invoice: draft | issued | reopened | void ; quote: draft | sent | accepted | declined | void | converted
   number           Int?      // null while draft; allocated at issue inside the counter transaction
   displayNumber    String?   // frozen text, e.g. "3100"
   billingModel     String    @default("general") // general | hourly | project | retainer (descriptive; drives defaults only)
@@ -1475,6 +1477,7 @@ model BillingDocument {
   allocations    BillingAllocation[] @relation("AllocationInvoice")
   events         BillingEvent[]
   accessTokens   BillingAccessToken[]
+  revisions      BillingDocumentRevision[]
 
   @@unique([entityId, kind, number])
   @@unique([scheduleId, schedulePeriod])
@@ -1636,6 +1639,33 @@ model StripeEvent {
   paymentId  String?
 
   @@index([outcome, receivedAt])
+}
+
+// Invoice reopen and re-issue (invoice-reopen-edit, owner request 2026-12-07): one row per reopen of an issued invoice, holding the full
+// issued version as the client had it (lines, totals, discount, dates, terms label, notes; lib/invoicing/revision.ts). APPEND-ONLY: never
+// updated or deleted (a source-reading test pins it). The reason is owner-typed (SSN / account-number-like text is refused) and never goes
+// into AuditLog or BillingEvent.
+model BillingDocumentRevision {
+  id              String   @id @default(uuid())
+  entityId        String
+  documentId      String
+  revision        Int      // 1, 2, ... per document
+  reason          String
+  snapshotVersion Int      @default(1)
+  snapshot        Json
+  displayNumber   String
+  totalCents      Int      // the issued total that was reopened
+  allocatedCents  Int      // applied at the moment of reopening
+  linksRevoked    Int      @default(0)
+  reopenedById    String?
+  createdAt       DateTime @default(now())
+
+  entity     Entity          @relation(fields: [entityId], references: [id])
+  document   BillingDocument @relation(fields: [documentId], references: [id])
+  reopenedBy User?           @relation("BillingDocumentRevisionReopener", fields: [reopenedById], references: [id], onDelete: SetNull)
+
+  @@unique([documentId, revision])
+  @@index([entityId, createdAt])
 }
 
 // One step of the AI review passes (L3) of a TaxReviewRun: run_started (config + estimate), payload (the exact redacted JSON that was

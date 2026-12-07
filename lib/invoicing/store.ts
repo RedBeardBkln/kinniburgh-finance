@@ -11,7 +11,9 @@
 //
 // Rules this file keeps:
 //  - archive-only: nothing is deleted or upserted. The ONE exception is `replaceDraftLines`, which deletes the lines of a DRAFT
-//    document (a draft is not a financial record) after asserting, in the same transaction, that the document is still a draft.
+//    document (a draft is not a financial record), or of a REOPENED invoice whose issued version was saved to BillingDocumentRevision
+//    in the reopen transaction, after asserting, in the same transaction, that the document is still in that state.
+//  - BillingDocumentRevision is insert-only (one row per reopen; never updated or deleted).
 //  - BillingEvent is append-only (only `appendEvent` creates; there is no update or delete path), and its payload passes
 //    `assertSafeEventData` (ids, counts and cents only).
 //  - numbers are allocated AT ISSUE inside the same transaction as the status flip, under the profile row lock, so a failed
@@ -26,10 +28,11 @@ import { db } from "@/lib/db";
 import { decimalToCents } from "@/lib/invoicing/cents";
 import { depositCapacityOk } from "@/lib/invoicing/deposit-match";
 import { InvoicingRefusal, CHANGED_IN_OTHER_TAB, isMissingColumn, isMissingInvoicingTable, isMissingPayFeature, isUniqueViolation } from "@/lib/invoicing/errors";
-import { INVOICING_NOT_SET_UP, INVOICING_SETUP_NEEDS_PAY_UPDATE } from "@/lib/invoicing/constants";
+import { INVOICING_NOT_SET_UP, INVOICING_SETUP_NEEDS_PAY_UPDATE, REOPEN_NEEDS_DB_UPDATE } from "@/lib/invoicing/constants";
 import { assertSafeEventData, type EventKind } from "@/lib/invoicing/events";
 import type { GlMap } from "@/lib/invoicing/gl-map";
-import { canVoidInvoice, canVoidPayment } from "@/lib/invoicing/state";
+import { canReissue, canReopenInvoice, canVoidInvoice, canVoidPayment } from "@/lib/invoicing/state";
+import { buildRevisionSnapshot, parseRevisionSnapshot, snapshotToRestore, type RestoreHeader, type RestoreLine } from "@/lib/invoicing/revision";
 import type { StripeFlagReason } from "@/lib/invoicing/constants";
 import { splitStripeAmount } from "@/lib/invoicing/stripe/apply-event";
 import { safeStripeIdOrNull } from "@/lib/invoicing/stripe/bank-pending";
@@ -240,6 +243,9 @@ export async function archiveClient(entityId: string, id: string): Promise<void>
       select: { totalCents: true, allocations: { where: { voidedAt: null }, select: { amountCents: true } } },
     });
     const withBalance = open.filter((i) => i.totalCents - i.allocations.reduce((s, a) => s + a.amountCents, 0) > 0).length;
+    // A reopened invoice is being edited and must be re-issued first (its client cannot change while it is reopened).
+    const reopened = await tx.billingDocument.findFirst({ where: { entityId, clientId: id, kind: "invoice", status: "reopened", archivedAt: null }, select: { displayNumber: true } });
+    if (reopened) throw new InvoicingRefusal(`Invoice ${reopened.displayNumber ?? ""} of this client is reopened for editing. Re-issue it before archiving the client.`);
     if (withBalance > 0) {
       throw new InvoicingRefusal(
         `This client has ${withBalance} issued invoice${withBalance === 1 ? "" : "s"} with a balance due. Record the payment (or void the invoice) before archiving the client.`
@@ -350,11 +356,13 @@ export async function archiveItem(entityId: string, id: string): Promise<void> {
 // ── Invoice drafts ────────────────────────────────────────────────────────────────
 
 /**
- * Replaces the lines of a DRAFT document. THE one place rows are deleted in this feature: drafts are not financial records, and
- * issued / void documents have no update path. It first asserts, in the same transaction, that the document is still a draft.
+ * Replaces the lines of a DRAFT document, or of a REOPENED invoice. THE one place rows are deleted in this feature: drafts are not
+ * financial records, and a reopened invoice had its issued version (every line) saved to BillingDocumentRevision in the reopen
+ * transaction (invoice-reopen-edit). Issued and void documents have no update path. It first asserts, in the same transaction, that the
+ * document is still in the `editable` state (never "issued" or "void").
  */
-async function replaceDraftLines(tx: Tx, entityId: string, documentId: string, lines: ValidatedDraft["lines"]): Promise<void> {
-  const draft = await tx.billingDocument.findFirst({ where: { id: documentId, entityId, status: "draft", archivedAt: null }, select: { id: true } });
+async function replaceDraftLines(tx: Tx, entityId: string, documentId: string, lines: ValidatedDraft["lines"], editable: "draft" | "reopened"): Promise<void> {
+  const draft = await tx.billingDocument.findFirst({ where: { id: documentId, entityId, status: editable, archivedAt: null }, select: { id: true } });
   if (!draft) throw new InvoicingRefusal(CHANGED_IN_OTHER_TAB);
   await tx.billingLine.deleteMany({ where: { documentId } });
   if (lines.length > 0) {
@@ -452,7 +460,8 @@ function headerData(draft: ValidatedDraft, defaultNetDays: number) {
 
 /**
  * Creates (documentId null) or updates an invoice DRAFT with its lines. On update `expectedUpdatedAt` must match the row, otherwise
- * another tab changed it and nothing is written.
+ * another tab changed it and nothing is written. The update path also edits a REOPENED invoice in place (it stays reopened; its client
+ * cannot change); creating always makes a draft.
  */
 export async function saveDraft(args: { entityId: string; userId: string; documentId: string | null; expectedUpdatedAt: Date | null; draft: ValidatedDraft }): Promise<{ id: string; updatedAt: Date }> {
   const { entityId, userId, documentId, expectedUpdatedAt, draft } = args;
@@ -463,22 +472,38 @@ export async function saveDraft(args: { entityId: string; userId: string; docume
     // Terms precedence: this invoice's own days, else the client's default, else the profile default (0 = due upon receipt).
     const data = headerData(draft, refs.clientDefaultNetDays ?? profile.defaultNetDays);
     let id: string;
+    let editable: "draft" | "reopened" = "draft";
     if (documentId === null) {
       const row = await tx.billingDocument.create({ data: { entityId, kind: "invoice", status: "draft", createdById: userId, ...data }, select: { id: true } });
       id = row.id;
       await appendEvent(tx, { entityId, kind: "created", actorId: userId, documentId: id, clientId: draft.clientId, data: { lineCount: draft.lines.length, totalCents: data.totalCents } });
     } else {
       if (!expectedUpdatedAt) throw new InvoicingRefusal(CHANGED_IN_OTHER_TAB);
+      const current = await tx.billingDocument.findFirst({
+        where: { id: documentId, entityId, kind: "invoice", status: { in: ["draft", "reopened"] }, archivedAt: null },
+        select: { status: true, clientId: true },
+      });
+      if (!current) throw new InvoicingRefusal(CHANGED_IN_OTHER_TAB);
+      editable = current.status === "reopened" ? "reopened" : "draft";
+      // A reopened invoice keeps its client: payments applied to it belong to that client, and so does its Benchtop time.
+      if (editable === "reopened" && draft.clientId !== current.clientId) throw new InvoicingRefusal("The client of a reopened invoice cannot be changed.");
       const res = await tx.billingDocument.updateMany({
-        where: { id: documentId, entityId, kind: "invoice", status: "draft", archivedAt: null, updatedAt: expectedUpdatedAt },
+        where: { id: documentId, entityId, kind: "invoice", status: editable, archivedAt: null, updatedAt: expectedUpdatedAt },
         data,
       });
       if (res.count !== 1) throw new InvoicingRefusal(CHANGED_IN_OTHER_TAB);
       id = documentId;
-      await appendEvent(tx, { entityId, kind: "edited", actorId: userId, documentId: id, clientId: draft.clientId, data: { lineCount: draft.lines.length, totalCents: data.totalCents } });
+      await appendEvent(tx, {
+        entityId,
+        kind: "edited",
+        actorId: userId,
+        documentId: id,
+        clientId: draft.clientId,
+        data: { lineCount: draft.lines.length, totalCents: data.totalCents, ...(editable === "reopened" ? { reopened: true } : {}) },
+      });
     }
     await assertTimeEntriesFree(tx, entityId, id, draft.lines.flatMap((l) => l.timeEntryIds));
-    await replaceDraftLines(tx, entityId, id, draft.lines);
+    await replaceDraftLines(tx, entityId, id, draft.lines, editable);
     const fresh = await tx.billingDocument.findUnique({ where: { id }, select: { updatedAt: true } });
     return { id, updatedAt: fresh?.updatedAt ?? new Date() };
   }, TX_OPTIONS);
@@ -538,23 +563,310 @@ export async function issueInvoice(args: {
   }, TX_OPTIONS);
 }
 
-export async function voidInvoice(args: { entityId: string; userId: string; documentId: string; reason: string }): Promise<void> {
+/**
+ * Voids an issued invoice, or a REOPENED one (owner answer Q10, plan Addendum A.1.2): voiding a reopened invoice voids the version that
+ * was ISSUED, so in the same transaction its latest saved version is first put back (the unsaved-to-client edits are discarded), then it
+ * is voided. Refused while any payment application is active.
+ */
+export async function voidInvoice(args: { entityId: string; userId: string; documentId: string; reason: string }): Promise<{ fromReopened: boolean }> {
   const { entityId, userId, documentId, reason } = args;
-  await db.$transaction(async (tx) => {
+  return db.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT "id" FROM "BillingDocument" WHERE "id" = ${documentId} FOR UPDATE`;
     const doc = await tx.billingDocument.findFirst({
       where: { id: documentId, entityId, kind: "invoice" },
-      select: { status: true, allocations: { where: { voidedAt: null }, select: { id: true } } },
+      select: { status: true, clientId: true, allocations: { where: { voidedAt: null }, select: { id: true } } },
     });
     if (!doc) throw new InvoicingRefusal("That invoice was not found.");
     const ck = canVoidInvoice(doc.status, doc.allocations.length);
     if (!ck.ok) throw new InvoicingRefusal(ck.error);
+    const fromReopened = doc.status === "reopened";
+    let revision: number | null = null;
+    if (fromReopened) {
+      const latest = await latestRestorable(tx, entityId, documentId, doc.clientId);
+      await applySnapshot(tx, entityId, documentId, latest.restore.header, latest.restore.lines);
+      revision = latest.revision;
+    }
     const res = await tx.billingDocument.updateMany({
-      where: { id: documentId, entityId, status: "issued" },
+      where: { id: documentId, entityId, status: doc.status },
       data: { status: "void", voidedAt: new Date(), voidReason: reason },
     });
     if (res.count !== 1) throw new InvoicingRefusal(CHANGED_IN_OTHER_TAB);
-    await appendEvent(tx, { entityId, kind: "voided", actorId: userId, documentId });
+    await appendEvent(tx, { entityId, kind: "voided", actorId: userId, documentId, ...(fromReopened ? { data: { fromReopened: true, revision } } : {}) });
+    return { fromReopened };
+  }, TX_OPTIONS);
+}
+
+// ── Reopen and re-issue (invoice-reopen-edit) ─────────────────────────────────────
+
+/** A stored Decimal(12,3) quantity as exact text without trailing zeros ("7.25"). */
+function quantityText(q: { toFixed(dp: number): string }): string {
+  const [whole, frac = ""] = q.toFixed(3).split(".");
+  const trimmed = frac.replace(/0+$/, "");
+  return trimmed ? `${whole}.${trimmed}` : (whole ?? "0");
+}
+
+/**
+ * Reopens an ISSUED invoice for editing (owner answers 2026-12-07), in ONE transaction under the invoice row lock: saves the issued
+ * version (every line, the totals, dates, terms label and notes) as a new BillingDocumentRevision row, revokes EVERY client link of the
+ * invoice (so no link can still work on a reopened invoice), then flips the status to "reopened". The number, displayNumber, issuedAt
+ * and the send fields are untouched. A stale page (updatedAt changed) or a racing reopen writes nothing. Before the revisions
+ * migration is applied it refuses with REOPEN_NEEDS_DB_UPDATE (the snapshot insert comes first, so nothing can be reopened without it).
+ */
+export async function reopenInvoice(args: {
+  entityId: string;
+  userId: string;
+  documentId: string;
+  expectedUpdatedAt: Date;
+  reason: string;
+  termsLabel: string;
+  now: Date;
+}): Promise<{ revisionId: string; revision: number; linksRevoked: number }> {
+  const { entityId, userId, documentId, expectedUpdatedAt, reason, termsLabel, now } = args;
+  try {
+    return await db.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "BillingDocument" WHERE "id" = ${documentId} FOR UPDATE`;
+      const doc = await tx.billingDocument.findFirst({
+        where: { id: documentId, entityId, kind: "invoice", archivedAt: null },
+        select: {
+          status: true, clientId: true, billingModel: true, title: true, poNumber: true, issueDate: true, dueDate: true, netDays: true,
+          notes: true, internalNotes: true, subtotalCents: true, discountKind: true, discountValue: true, discountCents: true, totalCents: true,
+          includeRemitTo: true, showEin: true, number: true, displayNumber: true, issuedAt: true, sentAt: true, lastSentAt: true, sendCount: true,
+          updatedAt: true,
+          client: { select: { name: true, archivedAt: true } },
+          lines: {
+            select: {
+              sortOrder: true, description: true, quantity: true, unit: true, unitPriceCents: true, discountKind: true, discountValue: true,
+              lineTotalCents: true, glCodeId: true, taxable: true, workDate: true, itemId: true, unitCostCents: true, markupBps: true,
+              costTransactionId: true, receiptId: true, timeEntryIds: true,
+            },
+            orderBy: { sortOrder: "asc" },
+          },
+          allocations: { where: { voidedAt: null }, select: { amountCents: true } },
+        },
+      });
+      if (!doc) throw new InvoicingRefusal("That invoice was not found.");
+      const ck = canReopenInvoice(doc.status);
+      if (!ck.ok) throw new InvoicingRefusal(ck.error);
+      if (doc.updatedAt.getTime() !== expectedUpdatedAt.getTime() || !doc.displayNumber) throw new InvoicingRefusal(CHANGED_IN_OTHER_TAB);
+      // Its edits are saved through the draft path, which needs a live client.
+      if (doc.client.archivedAt) throw new InvoicingRefusal("This invoice's client is archived, so the invoice cannot be reopened.");
+      const allocatedCents = doc.allocations.reduce((s, a) => s + a.amountCents, 0);
+      const max = await tx.billingDocumentRevision.aggregate({ where: { documentId }, _max: { revision: true } });
+      const revision = (max._max.revision ?? 0) + 1;
+      const snapshot = buildRevisionSnapshot({
+        header: {
+          clientId: doc.clientId,
+          clientName: doc.client.name,
+          billingModel: doc.billingModel,
+          title: doc.title,
+          poNumber: doc.poNumber,
+          issueDate: doc.issueDate,
+          dueDate: doc.dueDate,
+          netDays: doc.netDays,
+          termsLabel,
+          notes: doc.notes,
+          internalNotes: doc.internalNotes,
+          subtotalCents: doc.subtotalCents,
+          discountKind: doc.discountKind,
+          discountValue: doc.discountValue,
+          discountCents: doc.discountCents,
+          totalCents: doc.totalCents,
+          includeRemitTo: doc.includeRemitTo,
+          showEin: doc.showEin,
+          number: doc.number,
+          displayNumber: doc.displayNumber,
+          issuedAt: doc.issuedAt,
+          sentAt: doc.sentAt,
+          lastSentAt: doc.lastSentAt,
+          sendCount: doc.sendCount,
+        },
+        lines: doc.lines.map((l) => ({
+          sortOrder: l.sortOrder,
+          description: l.description,
+          quantity: quantityText(l.quantity),
+          unit: l.unit,
+          unitPriceCents: l.unitPriceCents,
+          discountKind: l.discountKind,
+          discountValue: l.discountValue,
+          lineTotalCents: l.lineTotalCents,
+          glCodeId: l.glCodeId,
+          taxable: l.taxable,
+          workDate: l.workDate,
+          itemId: l.itemId,
+          unitCostCents: l.unitCostCents,
+          markupBps: l.markupBps,
+          costTransactionId: l.costTransactionId,
+          receiptId: l.receiptId,
+          timeEntryIds: l.timeEntryIds,
+        })),
+        allocatedCents,
+      });
+      // 1. the frozen copy of the issued version, 2. every client link revoked, 3. the status flip (a guard test pins this order).
+      const row = await tx.billingDocumentRevision.create({
+        data: {
+          entityId,
+          documentId,
+          revision,
+          reason,
+          snapshotVersion: snapshot.v,
+          snapshot: snapshot as unknown as Prisma.InputJsonValue,
+          displayNumber: doc.displayNumber,
+          totalCents: doc.totalCents,
+          allocatedCents,
+          linksRevoked: 0,
+          reopenedById: userId,
+        },
+        select: { id: true },
+      });
+      const revoked = await tx.billingAccessToken.updateMany({ where: { documentId, entityId, revokedAt: null }, data: { revokedAt: now } });
+      if (revoked.count > 0) await appendEvent(tx, { entityId, kind: "link_revoked", actorId: userId, documentId, data: { count: revoked.count } });
+      const res = await tx.billingDocument.updateMany({
+        where: { id: documentId, entityId, kind: "invoice", status: "issued", archivedAt: null, updatedAt: expectedUpdatedAt },
+        data: { status: "reopened" },
+      });
+      if (res.count !== 1) throw new InvoicingRefusal(CHANGED_IN_OTHER_TAB); // rolls back the revision and the revocations
+      await appendEvent(tx, {
+        entityId,
+        kind: "reopened",
+        actorId: userId,
+        documentId,
+        clientId: doc.clientId,
+        data: { revisionId: row.id, revision, totalCents: doc.totalCents, allocatedCents, linksRevoked: revoked.count },
+      });
+      return { revisionId: row.id, revision, linksRevoked: revoked.count };
+    }, TX_OPTIONS);
+  } catch (err) {
+    if (err instanceof InvoicingRefusal) throw err;
+    if (isUniqueViolation(err)) throw new InvoicingRefusal(CHANGED_IN_OTHER_TAB); // two tabs reopening at once: (documentId, revision)
+    if (isMissingInvoicingTable(err) || isMissingColumn(err)) throw new InvoicingRefusal(REOPEN_NEEDS_DB_UPDATE);
+    throw err;
+  }
+}
+
+/**
+ * Re-issues a REOPENED invoice under the SAME number (owner answer 2): status back to "issued" with the (possibly edited) issue date and
+ * terms; the counter, number, displayNumber and issuedAt are never touched. Refused, under the invoice row lock, when the stored total
+ * is below what is already applied (no credit memos, no refunds) or the issue date is after an applied payment. One "reissued" timeline
+ * row carries the old and new totals.
+ */
+export async function reissueInvoice(args: {
+  entityId: string;
+  userId: string;
+  documentId: string;
+  expectedUpdatedAt: Date;
+  issueDate: Date;
+  netDays: number;
+  glCodeIds: string[];
+  /** Months ("YYYY-MM") before the current New York month this re-issue changes (plan Addendum A.3; computed by the caller). */
+  pastMonths?: string[];
+}): Promise<{ displayNumber: string; revision: number; oldTotalCents: number; newTotalCents: number; allocatedCents: number }> {
+  const { entityId, userId, documentId, expectedUpdatedAt, issueDate, netDays } = args;
+  return db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT "id" FROM "BillingDocument" WHERE "id" = ${documentId} FOR UPDATE`;
+    await assertGlIds(tx, entityId, args.glCodeIds);
+    const doc = await tx.billingDocument.findFirst({
+      where: { id: documentId, entityId, kind: "invoice", status: "reopened", archivedAt: null },
+      select: {
+        totalCents: true,
+        displayNumber: true,
+        clientId: true,
+        lines: { select: { timeEntryIds: true } },
+        allocations: { where: { voidedAt: null }, select: { amountCents: true, appliedOn: true } },
+      },
+    });
+    if (!doc || !doc.displayNumber) throw new InvoicingRefusal(CHANGED_IN_OTHER_TAB);
+    const revisions = await tx.billingDocumentRevision.findMany({ where: { documentId, entityId }, select: { id: true, revision: true, totalCents: true } });
+    const latest = revisions.reduce<(typeof revisions)[number] | null>((best, r) => (best === null || r.revision > best.revision ? r : best), null);
+    if (!latest) throw new InvoicingRefusal("This invoice has no saved issued version, so it cannot be re-issued.");
+    await assertTimeEntriesFree(tx, entityId, documentId, doc.lines.flatMap((l) => l.timeEntryIds ?? []));
+    const allocatedCents = doc.allocations.reduce((s, a) => s + a.amountCents, 0);
+    const earliest = doc.allocations.reduce<Date | null>((min, a) => (min === null || a.appliedOn.getTime() < min.getTime() ? a.appliedOn : min), null);
+    const ck = canReissue({ newTotalCents: doc.totalCents, allocatedCents, issueDate, earliestActiveAppliedOn: earliest });
+    if (!ck.ok) throw new InvoicingRefusal(ck.error);
+    const res = await tx.billingDocument.updateMany({
+      where: { id: documentId, entityId, kind: "invoice", status: "reopened", archivedAt: null, updatedAt: expectedUpdatedAt },
+      data: { status: "issued", issueDate, netDays, dueDate: dueDateFor(issueDate, netDays) },
+    });
+    if (res.count !== 1) throw new InvoicingRefusal(CHANGED_IN_OTHER_TAB);
+    await appendEvent(tx, {
+      entityId,
+      kind: "reissued",
+      actorId: userId,
+      documentId,
+      clientId: doc.clientId,
+      data: {
+        revisionId: latest.id,
+        revision: latest.revision,
+        oldTotalCents: latest.totalCents,
+        newTotalCents: doc.totalCents,
+        allocatedCents,
+        lineCount: doc.lines.length,
+        ...(args.pastMonths && args.pastMonths.length > 0 ? { pastMonths: args.pastMonths.length, firstPastMonth: args.pastMonths[0]! } : {}),
+      },
+    });
+    return { displayNumber: doc.displayNumber, revision: latest.revision, oldTotalCents: latest.totalCents, newTotalCents: doc.totalCents, allocatedCents };
+  }, TX_OPTIONS);
+}
+
+export const ISSUED_VERSION_UNREADABLE = "The issued version of this invoice could not be read; nothing was changed.";
+
+/** The latest saved issued version of a reopened invoice, ready to write back; refused when it is missing, unreadable or of another client. */
+async function latestRestorable(tx: Tx, entityId: string, documentId: string, clientId: string): Promise<{ id: string; revision: number; restore: NonNullable<ReturnType<typeof snapshotToRestore>> }> {
+  const rows = await tx.billingDocumentRevision.findMany({ where: { documentId, entityId }, select: { id: true, revision: true, snapshot: true } });
+  const latest = rows.reduce<(typeof rows)[number] | null>((best, r) => (best === null || r.revision > best.revision ? r : best), null);
+  const parsed = latest ? parseRevisionSnapshot(latest.snapshot) : null;
+  const restore = parsed ? snapshotToRestore(parsed) : null;
+  if (!latest || !restore) throw new InvoicingRefusal(ISSUED_VERSION_UNREADABLE);
+  if (restore.clientId !== clientId) throw new InvoicingRefusal("The saved issued version belongs to another client; nothing was changed.");
+  return { id: latest.id, revision: latest.revision, restore };
+}
+
+/**
+ * Writes a saved issued version back onto a REOPENED invoice: its lines (through `replaceDraftLines`, still the single delete) and its
+ * header (dates, terms, notes, discount, totals, print flags). Never the client, the number, displayNumber, issuedAt or the send fields;
+ * the status is left to the caller.
+ */
+async function applySnapshot(tx: Tx, entityId: string, documentId: string, header: RestoreHeader, lines: RestoreLine[]): Promise<void> {
+  await replaceDraftLines(tx, entityId, documentId, lines, "reopened");
+  const res = await tx.billingDocument.updateMany({ where: { id: documentId, entityId, kind: "invoice", status: "reopened", archivedAt: null }, data: header });
+  if (res.count !== 1) throw new InvoicingRefusal(CHANGED_IN_OTHER_TAB);
+}
+
+/**
+ * "Discard changes" (owner answer Q6, plan Addendum A.2): puts a REOPENED invoice back exactly as its latest saved issued version and
+ * returns it to "issued" under the same number. No revision row is added (it returns to a version already stored); one "restored"
+ * timeline row. Client links stay revoked; Benchtop is not called (the issued version's time was never unbilled).
+ */
+export async function restoreIssuedVersion(args: { entityId: string; userId: string; documentId: string; expectedUpdatedAt: Date }): Promise<{ revision: number; totalCents: number }> {
+  const { entityId, userId, documentId, expectedUpdatedAt } = args;
+  return db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT "id" FROM "BillingDocument" WHERE "id" = ${documentId} FOR UPDATE`;
+    const doc = await tx.billingDocument.findFirst({
+      where: { id: documentId, entityId, kind: "invoice", status: "reopened", archivedAt: null },
+      select: { clientId: true, totalCents: true, updatedAt: true, allocations: { where: { voidedAt: null }, select: { amountCents: true, appliedOn: true } } },
+    });
+    if (!doc || doc.updatedAt.getTime() !== expectedUpdatedAt.getTime()) throw new InvoicingRefusal(CHANGED_IN_OTHER_TAB);
+    const latest = await latestRestorable(tx, entityId, documentId, doc.clientId);
+    const { header, lines } = latest.restore;
+    await assertTimeEntriesFree(tx, entityId, documentId, lines.flatMap((l) => l.timeEntryIds));
+    // Defensive: no application can be added while reopened, only removed, so this cannot normally fail.
+    const allocatedCents = doc.allocations.reduce((s, a) => s + a.amountCents, 0);
+    const earliest = doc.allocations.reduce<Date | null>((min, a) => (min === null || a.appliedOn.getTime() < min.getTime() ? a.appliedOn : min), null);
+    if (!header.issueDate) throw new InvoicingRefusal(ISSUED_VERSION_UNREADABLE);
+    const ck = canReissue({ newTotalCents: header.totalCents, allocatedCents, issueDate: header.issueDate, earliestActiveAppliedOn: earliest });
+    if (!ck.ok) throw new InvoicingRefusal(ck.error);
+    await applySnapshot(tx, entityId, documentId, header, lines);
+    const res = await tx.billingDocument.updateMany({ where: { id: documentId, entityId, kind: "invoice", status: "reopened", archivedAt: null }, data: { status: "issued" } });
+    if (res.count !== 1) throw new InvoicingRefusal(CHANGED_IN_OTHER_TAB);
+    await appendEvent(tx, {
+      entityId,
+      kind: "restored",
+      actorId: userId,
+      documentId,
+      clientId: doc.clientId,
+      data: { revisionId: latest.id, revision: latest.revision, totalCents: header.totalCents, discardedTotalCents: doc.totalCents },
+    });
+    return { revision: latest.revision, totalCents: header.totalCents };
   }, TX_OPTIONS);
 }
 
@@ -646,7 +958,7 @@ export async function recordPayment(args: { entityId: string; userId: string; pa
       const byId = new Map(invoices.map((i) => [i.id, i]));
       for (const a of p.allocations) {
         const inv = byId.get(a.invoiceId)!;
-        if (inv.status !== "issued") throw new InvoicingRefusal("Payments can only be applied to issued invoices.");
+        if (inv.status !== "issued") throw new InvoicingRefusal("Payments can only be applied to issued invoices (a reopened invoice takes payments again once it is re-issued).");
         const open = inv.totalCents - inv.allocations.reduce((s, x) => s + x.amountCents, 0);
         if (a.amountCents > open) throw new InvoicingRefusal("An amount applied is more than that invoice's balance.");
       }
@@ -747,7 +1059,7 @@ export async function allocateExisting(args: { entityId: string; userId: string;
       where: { id: invoiceId, entityId, kind: "invoice", status: "issued", clientId: pay.clientId },
       select: { issueDate: true, totalCents: true, allocations: { where: { voidedAt: null }, select: { amountCents: true } } },
     });
-    if (!inv) throw new InvoicingRefusal("That invoice was not found for this payment's client, or it is not issued.");
+    if (!inv) throw new InvoicingRefusal("That invoice was not found for this payment's client, or it is not issued (a reopened invoice takes payments again once it is re-issued).");
     const remainder = pay.amountCents - pay.allocations.reduce((s, x) => s + x.amountCents, 0);
     const open = inv.totalCents - inv.allocations.reduce((s, x) => s + x.amountCents, 0);
     if (!Number.isSafeInteger(amountCents) || amountCents <= 0) throw new InvoicingRefusal("The amount applied must be greater than zero.");

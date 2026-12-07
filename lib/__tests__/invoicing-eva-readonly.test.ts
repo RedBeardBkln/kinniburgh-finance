@@ -66,6 +66,10 @@ const CALLS: Record<string, () => Promise<unknown>> = {
   sendInvoice: () => invoices.sendInvoice({ slug: SLUG, documentId: U, requestKey: U }),
   markStripeFlagReviewed: () => invoices.markStripeFlagReviewed({ slug: SLUG, flagEventId: U }),
   releaseBankPending: () => invoices.releaseBankPending({ slug: SLUG, pendingEventId: U }),
+  // invoice-reopen-edit
+  reopenInvoice: () => invoices.reopenInvoice({ slug: SLUG, documentId: U, expectedUpdatedAt: STAMP, reason: "Client disputed a line" }),
+  reissueInvoice: () => invoices.reissueInvoice({ slug: SLUG, documentId: U, expectedUpdatedAt: STAMP }),
+  restoreIssuedVersion: () => invoices.restoreIssuedVersion({ slug: SLUG, documentId: U, expectedUpdatedAt: STAMP }),
   // clients
   createClient: () => clients.createClient({ slug: SLUG, name: "Acme" }),
   updateClient: () => clients.updateClient({ slug: SLUG, id: U, name: "Acme" }),
@@ -135,7 +139,7 @@ function seed() {
     { id: "p1", entityId: E, enabled: true, goLiveOn: new Date("2026-10-01T00:00:00Z"), invoicePrefix: "", nextInvoiceNumber: 3100, quotePrefix: "Q-", nextQuoteNumber: 2001, numberPad: 0, defaultNetDays: 0, termsLabel: "Due upon receipt", businessAddress: "1 Test Road", showEinOnInvoice: false, includeRemitToByDefault: false, remitToUpdatedAt: null, glMap: GL },
   ];
   fake.glCode.rows = Object.values(GL).map((id) => ({ id, entityId: E, code: "1", name: "x", type: "revenue", archivedAt: null }));
-  for (const t of [fake.client, fake.clientContact, fake.billingDocument, fake.billingLine, fake.billingPayment, fake.billingAllocation, fake.billingEvent, fake.auditLog, fake.transaction, fake.document, fake.reimbursableItem, fake.billingAccessToken, fake.stripeEvent]) t.rows = [];
+  for (const t of [fake.client, fake.clientContact, fake.billingDocument, fake.billingLine, fake.billingPayment, fake.billingAllocation, fake.billingEvent, fake.auditLog, fake.transaction, fake.document, fake.reimbursableItem, fake.billingAccessToken, fake.stripeEvent, fake.billingDocumentRevision]) t.rows = [];
 }
 const snapshot = () => JSON.stringify(Object.values(fake).filter((v): v is FakeTable => v instanceof FakeTable).map((t) => t.rows));
 

@@ -372,27 +372,27 @@ export function BenchtopSyncStatus({
   slug: string;
   documentId: string;
   entryCount: number;
-  pending: { direction: "bill" | "unbill"; failed: boolean } | null;
+  /** What Benchtop still needs to hear, in order (empty = up to date). Removed entries of a revision are an extra "unbill" step. */
+  pending: { direction: "bill" | "unbill"; failed: boolean; count?: number }[];
   canAct: boolean;
 }) {
   const { pending: busy, error, ok, run } = useRunner();
-  const what = `${entryCount} Benchtop time ${entryCount === 1 ? "entry" : "entries"}`;
-  if (!pending) {
-    return <p className="text-sm text-muted-foreground">This invoice bills {what}. Benchtop is up to date.</p>;
+  const what = (n: number) => `${n} Benchtop time ${n === 1 ? "entry" : "entries"}`;
+  if (pending.length === 0) {
+    return <p className="text-sm text-muted-foreground">This invoice bills {what(entryCount)}. Benchtop is up to date.</p>;
   }
-  const verb = pending.direction === "bill" ? "marked billed" : "marked unbilled";
   return (
     <div className="space-y-2">
-      <p className="text-sm text-yellow-900">
-        This invoice bills {what}, but they have not been {verb} in Benchtop yet{pending.failed ? " (the last try failed)" : ""}.
-      </p>
+      {pending.map((p, i) => (
+        <p key={i} className="text-sm text-yellow-900">
+          {p.direction === "bill"
+            ? `This invoice bills ${what(p.count ?? entryCount)}, but they have not been marked billed in Benchtop yet`
+            : `${what(p.count ?? entryCount)} ${(p.count ?? entryCount) === 1 ? "is" : "are"} no longer billed on this invoice, but ${(p.count ?? entryCount) === 1 ? "has" : "have"} not been marked unbilled in Benchtop yet`}
+          {p.failed ? " (the last try failed)" : ""}.
+        </p>
+      ))}
       {canAct ? (
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={busy}
-          onClick={() => run(() => syncBenchtopTime({ slug, documentId }), { okMessage: `Benchtop updated: the time is ${verb}.` })}
-        >
+        <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => syncBenchtopTime({ slug, documentId }), { okMessage: "Benchtop updated." })}>
           {busy ? "Updating…" : "Update Benchtop now"}
         </Button>
       ) : null}

@@ -31,6 +31,7 @@ const TYPE_META: Record<string, { label: string; icon: React.ReactNode; color: s
   cc_funding_shortfall: { label: "Card funding shortfall", icon: <Wallet className="h-4 w-4" />, color: "text-orange-600" },
   policy_expiry: { label: "Policy expiring", icon: <ShieldAlert className="h-4 w-4" />, color: "text-cyan-600" },
   large_spend: { label: "Large spend", icon: <Banknote className="h-4 w-4" />, color: "text-fuchsia-500" },
+  invoice_past_month: { label: "Invoice changed an ended month", icon: <AlertTriangle className="h-4 w-4" />, color: "text-amber-600" },
 };
 
 function relativeTime(date: Date): string {

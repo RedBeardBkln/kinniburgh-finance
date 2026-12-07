@@ -11,7 +11,7 @@ import { loadArchivedDraftRows, loadInvoiceRows } from "@/lib/invoicing/document
 import { buildInvoiceList, parseShowArchived } from "@/lib/invoicing/invoice-list";
 import { loadInvoicingContext } from "@/lib/invoicing/gate-build";
 import { formatCents } from "@/lib/invoicing/money";
-import { DISPLAY_STATE_LABELS, nyToday } from "@/lib/invoicing/state";
+import { DISPLAY_STATE_LABELS, isOnBooks, nyToday } from "@/lib/invoicing/state";
 import { TableScroll } from "@/components/ui/table-scroll";
 
 interface PageProps {
@@ -52,7 +52,8 @@ export default async function InvoicesPage({ params, searchParams }: PageProps) 
   const today = nyToday(new Date());
   const [rows, archivedDrafts] = await Promise.all([loadInvoiceRows(ctx.entity.id, today), loadArchivedDraftRows(ctx.entity.id, today)]);
   const list = buildInvoiceList(rows, archivedDrafts, showArchived);
-  const issued = rows.filter((r) => r.status === "issued");
+  // On the books: issued, or reopened for editing (at its current figures; a reopened invoice is never overdue).
+  const issued = rows.filter((r) => isOnBooks(r.status));
   const outstanding = issued.reduce((s, r) => s + r.balanceCents, 0);
   const overdue = issued.filter((r) => r.overdue).reduce((s, r) => s + r.balanceCents, 0);
   const monthPrefix = today.toISOString().slice(0, 7);
@@ -128,7 +129,7 @@ export default async function InvoicesPage({ params, searchParams }: PageProps) 
                         {r.overdue ? <span className="ml-1 text-xs text-red-700">overdue {r.daysPastDue}d</span> : null}
                       </td>
                       <td className="text-right">{formatCents(r.totalCents)}</td>
-                      <td className="text-right">{r.status === "issued" ? formatCents(r.balanceCents) : "—"}</td>
+                      <td className="text-right">{isOnBooks(r.status) ? formatCents(r.balanceCents) : "—"}</td>
                     </tr>
                   ))}
                 </tbody>

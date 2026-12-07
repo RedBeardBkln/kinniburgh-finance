@@ -4,7 +4,7 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import type { Route } from "next";
 import { Button } from "@/components/ui/button";
-import { archiveDraft, issueInvoice, saveDraft, sendInvoice } from "@/actions/invoices";
+import { archiveDraft, issueInvoice, reissueInvoice, saveDraft, sendInvoice } from "@/actions/invoices";
 import { MODAL_OVERLAY, modalPanelClass } from "@/components/ui/modal-frame";
 import { cn } from "@/lib/utils";
 import { newRequestKey } from "@/lib/invoicing/request-key";
@@ -15,12 +15,16 @@ import type { CostTransactionOption, GlOption, ItemView } from "@/lib/invoicing/
 import type { InvoiceDetail } from "@/lib/invoicing/documents-build";
 import { ErrorLine, Field, INPUT, OkLine } from "@/components/invoicing/shared";
 import { BenchtopImportDialog, type ImportedTime } from "@/components/invoicing/benchtop-time";
+import { monthLabel } from "@/lib/invoicing/revision";
 
 // The invoice editor. The totals shown while typing come from lib/invoicing/money.ts, the SAME module the server recomputes with
 // (nothing the browser computes is trusted). Quantity x rate lines cover hourly work (hours typed, or imported from the Benchtop time log
 // with "Import time from Benchtop"), project and retainer billing. Issuing is owner-only and numbers the invoice; issued invoices are read-only.
 // One "Save" button opens a dialog: save as draft, save as final (issue), or save as final and send (issue, then e-mail it to the
 // client's contacts ticked "Receives invoices"). Nothing is ever e-mailed except by that last choice or the Send button.
+// Reopened mode (invoice-reopen-edit): an issued invoice the owner reopened is edited here too, under its number; its client cannot
+// change, there is no archive, and the dialog offers Save changes / Re-issue / Re-issue and send (same number, never below what is
+// already applied: the server decides, the hint here only mirrors it).
 
 interface LineState {
   key: number;
@@ -52,6 +56,17 @@ export interface EditorClient {
   /** Benchtop time import: the linked Benchtop client, and the client's default hourly rate. */
   benchtopClientId: string | null;
   hourlyRateCents: number | null;
+}
+
+/** Reopened mode: the number it keeps, what is applied, and the issued version's figures (for the "ended month" hint; plan Addendum A.3). */
+export interface ReopenedEditorInfo {
+  displayNumber: string;
+  appliedCents: number;
+  issuedIssueDate?: string | null;
+  issuedTotalCents?: number | null;
+  issuedDiscountCents?: number | null;
+  /** The current America/New_York month, "YYYY-MM" (decided on the server). */
+  currentMonth?: string;
 }
 
 export interface EditorProfile {
@@ -139,6 +154,8 @@ export function InvoiceEditor({
   preselectClientId,
   emailReady,
   benchtopConnected,
+  mode = "draft",
+  reopened,
 }: {
   slug: string;
   clients: EditorClient[];
@@ -155,6 +172,10 @@ export function InvoiceEditor({
   emailReady: boolean;
   /** A Benchtop connection key is saved (Benchtop time import). */
   benchtopConnected: boolean;
+  /** "reopened": editing a reopened issued invoice (decided on the server). */
+  mode?: "draft" | "reopened";
+  /** The number it keeps and what is already applied to it (reopened mode only). */
+  reopened?: ReopenedEditorInfo;
 }) {
   const router = useRouter();
   const blankLine = (key: number, over: Partial<LineState> = {}): LineState => emptyLine(key, defaultGlId ?? "", over);
@@ -203,12 +224,23 @@ export function InvoiceEditor({
   const [choosing, setChoosing] = useState(false);
   const [importing, setImporting] = useState(false);
 
+  const isReopened = mode === "reopened" && reopened !== undefined;
   const hourly = billingModel === "hourly";
   const client = clients.find((c) => c.id === clientId);
   const effectiveNetDays = netDays.trim() !== "" ? Number(netDays) : (client?.defaultNetDays ?? profile.defaultNetDays);
 
   // Live totals (same module as the server).
   const live = computeLive(lines, discKind, discValue);
+  const belowApplied = isReopened && live.totals !== null && live.totals.totalCents < reopened.appliedCents;
+  // Best-effort hint only (the server decides, and also catches a line moved to another income account): re-issuing a change to a
+  // month that has ended is allowed and sends the owner a notification.
+  const endedMonths = (() => {
+    if (!isReopened || !reopened.currentMonth || !reopened.issuedIssueDate || live.totals === null) return [];
+    const changed = live.totals.totalCents !== reopened.issuedTotalCents || live.totals.discountCents !== reopened.issuedDiscountCents || (issueDate !== "" && issueDate !== reopened.issuedIssueDate);
+    if (!changed) return [];
+    const months = [reopened.issuedIssueDate.slice(0, 7), ...(issueDate !== "" ? [issueDate.slice(0, 7)] : [])];
+    return [...new Set(months)].filter((m) => m < (reopened.currentMonth ?? "")).sort();
+  })();
 
   function setLine(key: number, patch: Partial<LineState>) {
     setLines((ls) => ls.map((l) => (l.key === key ? { ...l, ...patch } : l)));
@@ -315,10 +347,50 @@ export function InvoiceEditor({
     try {
       const saved = await save();
       if (saved) {
-        setOk("Draft saved.");
+        setOk(isReopened ? "Changes saved. The invoice is still reopened: re-issue it to make it final again." : "Draft saved.");
         if (!initial) router.replace(`/business/${slug}/invoices/${saved.id}` as Route);
         else router.refresh();
       }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** E-mails the (re-)issued invoice; returns the fixed outcome value the invoice page turns into a notice. */
+  async function sendOutcome(id: string): Promise<string> {
+    try {
+      const sent = await sendInvoice({ slug, documentId: id, requestKey: newRequestKey() });
+      return "error" in sent
+        ? (sent.sendFailure ?? "failed")
+        : sent.payLink === "omitted_not_configured"
+          ? "ok_nolink"
+          : sent.payLink === "omitted_bank_pending"
+            ? "ok_bankpending"
+            : sent.payLink === "omitted_check_failed"
+              ? "ok_nolinkcheck"
+              : "ok";
+    } catch {
+      return "failed";
+    }
+  }
+
+  /** Reopened mode: saves the edits, re-issues under the same number and, when `send` is set, e-mails it. Lands on the invoice's page. */
+  async function onReissue(send: boolean) {
+    setChoosing(false);
+    setBusy(true);
+    setError(null);
+    setOk(null);
+    try {
+      const saved = await save();
+      if (!saved) return;
+      const r = await reissueInvoice({ slug, documentId: saved.id, expectedUpdatedAt: saved.updatedAt });
+      if ("error" in r) {
+        setError(r.error);
+        return;
+      }
+      const query = send ? `?send=re_${await sendOutcome(saved.id)}` : "?send=reissued";
+      router.replace(`/business/${slug}/invoices/${saved.id}${query}` as Route);
+      router.refresh();
     } finally {
       setBusy(false);
     }
@@ -340,23 +412,7 @@ export function InvoiceEditor({
       }
       let query = "";
       if (send) {
-        let outcome = "failed";
-        try {
-          const sent = await sendInvoice({ slug, documentId: saved.id, requestKey: newRequestKey() });
-          outcome =
-            "error" in sent
-              ? (sent.sendFailure ?? "failed")
-              : sent.payLink === "omitted_not_configured"
-                ? "ok_nolink"
-                : sent.payLink === "omitted_bank_pending"
-                  ? "ok_bankpending"
-                  : sent.payLink === "omitted_check_failed"
-                    ? "ok_nolinkcheck"
-                    : "ok";
-        } catch {
-          outcome = "failed";
-        }
-        query = `?send=${outcome}`;
+        query = `?send=${await sendOutcome(saved.id)}`;
       }
       router.replace(`/business/${slug}/invoices/${saved.id}${query}` as Route);
       router.refresh();
@@ -381,8 +437,8 @@ export function InvoiceEditor({
   return (
     <div className="space-y-6">
       <div className="grid gap-3 sm:grid-cols-3">
-        <Field label="Client">
-          <select className={INPUT} value={clientId} onChange={(e) => pickClient(e.target.value)}>
+        <Field label="Client" hint={isReopened ? "The client of a reopened invoice cannot be changed." : undefined}>
+          <select className={INPUT} value={clientId} disabled={isReopened} onChange={(e) => pickClient(e.target.value)}>
             <option value="">Choose a client…</option>
             {clients.map((c) => (
               <option key={c.id} value={c.id}>
@@ -403,7 +459,14 @@ export function InvoiceEditor({
         <Field label="Title (optional)">
           <input className={INPUT} value={title} onChange={(e) => setTitle(e.target.value)} />
         </Field>
-        <Field label="Issue date" hint="Blank = today when issued. Cannot be in the future or before invoicing started.">
+        <Field
+          label="Issue date"
+          hint={
+            isReopened
+              ? "Required. Keep the original date or change it; it cannot be in the future, before invoicing started or after a payment already applied."
+              : "Blank = today when issued. Cannot be in the future or before invoicing started."
+          }
+        >
           <input type="date" className={INPUT} value={issueDate} onChange={(e) => setIssueDate(e.target.value)} />
         </Field>
         <Field label="Days until due" hint={`Blank = ${client?.defaultNetDays ?? profile.defaultNetDays} (${profile.termsLabel}).`}>
@@ -576,6 +639,13 @@ export function InvoiceEditor({
                 <dt>Due</dt>
                 <dd>{Number.isFinite(effectiveNetDays) && effectiveNetDays > 0 ? `${effectiveNetDays} days after issue` : profile.termsLabel}</dd>
               </div>
+              {isReopened && reopened.appliedCents > 0 ? (
+                <div className="flex justify-between text-xs text-muted-foreground">
+                  <dt>Already applied</dt>
+                  <dd>{formatCents(reopened.appliedCents)}</dd>
+                </div>
+              ) : null}
+              {belowApplied ? <p className="text-xs text-red-700">Below the {formatCents(reopened.appliedCents)} already applied: re-issue will be refused.</p> : null}
             </dl>
           ) : (
             <p className="text-sm text-muted-foreground">{live.error}</p>
@@ -593,7 +663,7 @@ export function InvoiceEditor({
           {busy ? "Working…" : "Save"}
         </Button>
         {canIssue ? null : <span className="self-center text-xs text-muted-foreground">Only the owner can issue an invoice.</span>}
-        {docId ? (
+        {docId && !isReopened ? (
           <Button variant="ghost" onClick={onArchive} disabled={busy}>
             Archive draft
           </Button>
@@ -612,7 +682,37 @@ export function InvoiceEditor({
           onImport={addImportedTime}
         />
       ) : null}
-      {choosing ? (
+      {choosing && isReopened ? (
+        <ReissueChoiceDialog
+          displayNumber={reopened.displayNumber}
+          reissueBlocked={
+            !canIssue
+              ? "Only the owner can re-issue an invoice."
+              : setupMissing.length > 0
+                ? `Re-issuing is turned off until ${setupMissing.join(" and ")} ${setupMissing.length === 1 ? "is" : "are"} set in settings.`
+                : issueDate === ""
+                  ? "Choose an issue date first."
+                  : belowApplied
+                    ? `The new total is below the ${formatCents(reopened.appliedCents)} already applied.`
+                    : null
+          }
+          sendBlocked={!emailReady ? "E-mail is not set up yet (INVOICE_EMAIL_FROM is not set in Vercel, or is not an address on the verified domain)." : (client?.recipients.length ?? 0) === 0 ? "No contact of this client is ticked \"Receives invoices\"." : null}
+          recipients={client?.recipients ?? []}
+          onCancel={() => setChoosing(false)}
+          onSaveChanges={() => {
+            setChoosing(false);
+            void onSave();
+          }}
+          endedMonthHint={
+            endedMonths.length > 0
+              ? `This changes ${endedMonths.map(monthLabel).join(" and ")}, ${endedMonths.length === 1 ? "a month that has" : "months that have"} ended. Re-issuing is allowed; you will get a notification.`
+              : null
+          }
+          onReissue={() => void onReissue(false)}
+          onReissueAndSend={() => void onReissue(true)}
+        />
+      ) : null}
+      {choosing && !isReopened ? (
         <SaveChoiceDialog
           finalBlocked={!canIssue ? "Only the owner can issue an invoice." : setupMissing.length > 0 ? `Saving as final is turned off until ${setupMissing.join(" and ")} ${setupMissing.length === 1 ? "is" : "are"} set in settings.` : null}
           sendBlocked={!emailReady ? "E-mail is not set up yet (INVOICE_EMAIL_FROM is not set in Vercel, or is not an address on the verified domain)." : (client?.recipients.length ?? 0) === 0 ? "No contact of this client is ticked \"Receives invoices\"." : null}
@@ -670,6 +770,64 @@ function SaveChoiceDialog({
             </Button>
             <p className="mt-1 break-all text-xs text-muted-foreground">
               {finalBlocked ?? sendBlocked ?? `Numbers the invoice and e-mails the PDF to ${recipients.join(", ")}.`}
+            </p>
+          </div>
+        </div>
+        <div className="flex justify-end">
+          <Button variant="ghost" onClick={onCancel}>
+            Cancel
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ReissueChoiceDialog({
+  displayNumber,
+  endedMonthHint,
+  reissueBlocked,
+  sendBlocked,
+  recipients,
+  onCancel,
+  onSaveChanges,
+  onReissue,
+  onReissueAndSend,
+}: {
+  displayNumber: string;
+  endedMonthHint: string | null;
+  reissueBlocked: string | null;
+  sendBlocked: string | null;
+  recipients: string[];
+  onCancel: () => void;
+  onSaveChanges: () => void;
+  onReissue: () => void;
+  onReissueAndSend: () => void;
+}) {
+  return (
+    <div className={MODAL_OVERLAY} role="dialog" aria-modal="true" aria-label="Save reopened invoice">
+      <div className={cn(modalPanelClass("md"), "space-y-4 bg-background p-5 shadow-lg")}>
+        <h2 className="text-base font-semibold">Save invoice {displayNumber}</h2>
+        {endedMonthHint ? <p className="rounded-md border border-yellow-200 bg-yellow-50 px-3 py-2 text-xs text-yellow-900">{endedMonthHint}</p> : null}
+        <div className="space-y-3">
+          <div>
+            <Button className="w-full justify-start" variant="outline" onClick={onSaveChanges}>
+              Save changes
+            </Button>
+            <p className="mt-1 text-xs text-muted-foreground">Keeps it reopened. Nothing is sent; the client cannot pay meanwhile.</p>
+          </div>
+          <div>
+            <Button className="w-full justify-start" variant="outline" onClick={onReissue} disabled={reissueBlocked !== null}>
+              Re-issue as {displayNumber}
+            </Button>
+            <p className="mt-1 text-xs text-muted-foreground">{reissueBlocked ?? "Makes it final again under the same number. Nothing is e-mailed."}</p>
+          </div>
+          <div>
+            <Button className="w-full justify-start" onClick={onReissueAndSend} disabled={reissueBlocked !== null || sendBlocked !== null}>
+              Re-issue as {displayNumber} and send
+            </Button>
+            <p className="mt-1 break-all text-xs text-muted-foreground">
+              {reissueBlocked ?? sendBlocked ?? `Makes it final again and e-mails the PDF to ${recipients.join(", ")}.`}
             </p>
           </div>
         </div>

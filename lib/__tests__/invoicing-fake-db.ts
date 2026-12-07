@@ -209,9 +209,11 @@ export class FakeDb {
   // Phase 2 (online payments)
   billingAccessToken = new FakeTable(this, "billingAccessToken", () => ({ revokedAt: null, firstViewedAt: null, lastViewedAt: null, viewCount: 0 }), [["tokenHash"], ["mintKey"]]);
   stripeEvent = new FakeTable(this, "stripeEvent", () => ({}), [["id"]]);
+  // Invoice reopen and re-issue (invoice-reopen-edit)
+  billingDocumentRevision = new FakeTable(this, "billingDocumentRevision", () => ({ snapshotVersion: 1, linksRevoked: 0 }), [["documentId", "revision"]]);
 
   private tables(): FakeTable[] {
-    return [this.invoicingProfile, this.client, this.clientContact, this.reimbursableItem, this.billingDocument, this.billingLine, this.billingPayment, this.billingAllocation, this.billingEvent, this.glCode, this.transaction, this.receipt, this.document, this.auditLog, this.entity, this.user, this.billingAccessToken, this.stripeEvent];
+    return [this.invoicingProfile, this.client, this.clientContact, this.reimbursableItem, this.billingDocument, this.billingLine, this.billingPayment, this.billingAllocation, this.billingEvent, this.glCode, this.transaction, this.receipt, this.document, this.auditLog, this.entity, this.user, this.billingAccessToken, this.stripeEvent, this.billingDocumentRevision];
   }
 
   allocationsWhere(pred: (a: Row) => boolean): Row[] {

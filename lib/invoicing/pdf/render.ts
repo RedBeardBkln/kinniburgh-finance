@@ -147,7 +147,7 @@ export async function renderInvoicePdf(rawInput: PdfInput, opts: RenderOptions =
   const fonts = await embedFonts(doc, brandFonts);
   const measure = (text: string, size: number, bold?: boolean, face?: Face) => widthOf(pick(fonts, bold, face), text, size);
 
-  doc.setTitle(`${input.documentLabel} ${input.displayNumber ?? "draft"}`);
+  doc.setTitle(`${input.documentLabel} ${input.displayNumber ?? "draft"}${input.status === "reopened" && input.displayNumber ? " (draft)" : ""}`);
   doc.setAuthor(input.business.name);
   doc.setCreator(input.business.name);
   doc.setProducer(input.business.name);
@@ -255,7 +255,7 @@ function drawModel(doc: PDFDocument, model: PdfModel, input: PdfInput, fonts: Fo
       });
       y = top - model.headerBlockH;
     } else {
-      text(page, `${input.documentLabel} ${input.displayNumber ?? "draft"} (continued)`, L.margin, y - 12, 11, fonts.slabBold);
+      text(page, `${input.documentLabel} ${input.displayNumber ?? "draft"}${input.status === "reopened" && input.displayNumber ? " (draft)" : ""} (continued)`, L.margin, y - 12, 11, fonts.slabBold);
       y -= L.contHeaderH;
     }
 

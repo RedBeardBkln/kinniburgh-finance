@@ -17,7 +17,7 @@ import { loadBenchtopStatus } from "@/lib/invoicing/benchtop-build";
 import { BenchtopClientLink } from "@/components/invoicing/benchtop-time";
 import { formatCents } from "@/lib/invoicing/money";
 import { loadClientPayments, loadOpenInvoices } from "@/lib/invoicing/payments-build";
-import { DISPLAY_STATE_LABELS, nyToday } from "@/lib/invoicing/state";
+import { DISPLAY_STATE_LABELS, isOnBooks, nyToday } from "@/lib/invoicing/state";
 import { isUuid, toIsoDate } from "@/lib/invoicing/validate";
 import { TableScroll } from "@/components/ui/table-scroll";
 
@@ -55,7 +55,7 @@ export default async function ClientDetailPage({ params }: PageProps) {
     loadBenchtopStatus(ctx.entity.id),
   ]);
   const invoices = rows.filter((r) => r.clientId === id);
-  const balance = invoices.filter((r) => r.status === "issued").reduce((s, r) => s + r.balanceCents, 0);
+  const balance = invoices.filter((r) => isOnBooks(r.status)).reduce((s, r) => s + r.balanceCents, 0);
   const deposits = payments.reduce((s, p) => s + p.unappliedDepositCents, 0);
   // Everything that changes data is owner-only; the page decides read-only mode on the server and passes a plain boolean.
   const readOnly = !ctx.owner.allowed;
@@ -112,7 +112,7 @@ export default async function ClientDetailPage({ params }: PageProps) {
                         <Badge variant={r.state === "paid" ? "success" : r.overdue ? "destructive" : "outline"}>{DISPLAY_STATE_LABELS[r.state]}</Badge>
                       </td>
                       <td className="text-right">{formatCents(r.totalCents)}</td>
-                      <td className="text-right">{r.status === "issued" ? formatCents(r.balanceCents) : ""}</td>
+                      <td className="text-right">{isOnBooks(r.status) ? formatCents(r.balanceCents) : ""}</td>
                     </tr>
                   ))}
                 </tbody>

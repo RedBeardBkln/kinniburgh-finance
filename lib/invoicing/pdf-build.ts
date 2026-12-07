@@ -74,7 +74,8 @@ export async function loadInvoicePdfSource(documentId: string, opts: PdfSourceOp
 
     const percentDisc = detail.discountKind === "percent";
     const input: PdfInput = {
-      status: detail.status === "void" ? "void" : detail.status === "draft" ? "draft" : "issued",
+      // A reopened invoice is being edited: the owner's download keeps its number with a DRAFT watermark (owner answer Q3) until it is re-issued.
+      status: detail.status === "void" ? "void" : detail.status === "draft" ? "draft" : detail.status === "reopened" ? "reopened" : "issued",
       displayNumber: detail.displayNumber,
       title: detail.title,
       poNumber: detail.poNumber,
@@ -95,8 +96,8 @@ export async function loadInvoicePdfSource(documentId: string, opts: PdfSourceOp
       discountCents: detail.discountCents,
       discountLabel: detail.discountCents > 0 ? (percentDisc ? `Discount (${detail.discountValueText}%)` : "Discount") : null,
       totalCents: detail.totalCents,
-      paidCents: detail.status === "issued" ? detail.allocatedCents : 0,
-      balanceCents: detail.status === "issued" ? detail.balanceCents : detail.status === "void" ? 0 : detail.totalCents,
+      paidCents: detail.status === "issued" || detail.status === "reopened" ? detail.allocatedCents : 0,
+      balanceCents: detail.status === "issued" || detail.status === "reopened" ? detail.balanceCents : detail.status === "void" ? 0 : detail.totalCents,
       notes: detail.notes,
       termsText: profile.termsText,
       footerText: profile.footerText,
@@ -104,7 +105,7 @@ export async function loadInvoicePdfSource(documentId: string, opts: PdfSourceOp
       payOnline: opts.payUrl ? { url: opts.payUrl } : null,
       documentLabel: "Invoice",
     };
-    return { status: "ok", input, logo, filename: safeFilename(detail.displayNumber), entityId: head.entityId, documentId };
+    return { status: "ok", input, logo, filename: safeFilename(detail.status === "reopened" && detail.displayNumber ? `${detail.displayNumber}-draft` : detail.displayNumber), entityId: head.entityId, documentId };
   } catch (err) {
     if (isMissingInvoicingTable(err)) return { status: "not_migrated" };
     throw err;
