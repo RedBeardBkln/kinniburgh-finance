@@ -79,7 +79,9 @@ export async function loadInvoicePdfSource(documentId: string, opts: PdfSourceOp
       displayNumber: detail.displayNumber,
       title: detail.title,
       poNumber: detail.poNumber,
-      business: { name: head.entity.name, dbaName: head.entity.dbaName, addressLines: splitLines(profile.businessAddress), einText },
+      // Customer-facing documents carry the trade name only (owner decision 2026-12-07: the dba LaunchTime Solutions is registered
+      // with CT and the bank, and the legal LLC name is dropped from the PDF). The legal name is used only when no dba is set.
+      business: { name: head.entity.dbaName?.trim() || head.entity.name, dbaName: null, addressLines: splitLines(profile.businessAddress), einText },
       billTo: { name: client.name, addressLines: billAddress },
       issueDate: detail.issueDate,
       dueText: dueText(detail, profile.termsLabel),

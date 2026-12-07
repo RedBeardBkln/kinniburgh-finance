@@ -303,6 +303,24 @@ describe("A-1: the owner's PDF source of a reopened invoice", () => {
   });
 });
 
+describe("PDF business name (owner decision 2026-12-07: the dba only, never the legal LLC name)", () => {
+  it("with a dba set, the header and PDF metadata carry only the dba; without one it falls back to the legal name", async () => {
+    const inv = await issued([line("Consulting", "1", "1000.00")]);
+    fake.entity.rows[0]!.dbaName = "LaunchTime Solutions";
+    const src = await loadInvoicePdfSource(inv.id, { noLogo: true });
+    if (src.status !== "ok") throw new Error(`pdf source ${src.status}`);
+    expect(src.input.business).toMatchObject({ name: "LaunchTime Solutions", dbaName: null });
+    const model = buildPdfModel(src.input, (t: string) => t.length * 5);
+    expect(JSON.stringify(model)).not.toContain("Eric Kinniburgh Consulting");
+    expect(JSON.stringify(model)).not.toContain("dba ");
+    fake.entity.rows[0]!.dbaName = "   ";
+    const legal = await loadInvoicePdfSource(inv.id, { noLogo: true });
+    if (legal.status !== "ok") throw new Error("pdf source legal");
+    expect(legal.input.business.name).toBe("Eric Kinniburgh Consulting, LLC");
+    fake.entity.rows[0]!.dbaName = null;
+  });
+});
+
 describe("gaps found by mutation (Tester round 1)", () => {
   it("reopen revokes EVERY unrevoked token, an already-expired one included (plan 4.4 step 5)", async () => {
     const inv = await issued();
