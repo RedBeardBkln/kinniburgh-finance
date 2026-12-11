@@ -14,6 +14,7 @@ import { endLineConfirmText, type LaterAddContext } from "@/lib/budget-first-edi
 import { TableScroll } from "@/components/ui/table-scroll";
 import { RecurringTagSelect } from "@/components/forecast/recurring-tag-select";
 import { ConvertToRecurringModal } from "./convert-to-recurring-modal";
+import { BudgetLineDetailDialog } from "./budget-line-detail-dialog";
 import {
   ancestorTags,
   convertBlockReason,
@@ -123,6 +124,8 @@ interface BudgetPageClientProps {
   laterAdd?: LaterAddContext | null;
   /** Recurring expenses of the entities in view (with entity), for the Convert dialog's duplicate check. */
   recurringForConvert?: Array<ConvertRecurring & { entityId: string }>;
+  /** The bucket in view (entity slug, or "taxes" for All Entities); the line detail dialog loads in the same view. */
+  bucket: string;
 }
 
 interface BudgetRowForEdit {
@@ -156,6 +159,7 @@ export function BudgetPageClient({
   annualReserveAlerts,
   laterAdd = null,
   recurringForConvert = [],
+  bucket,
 }: BudgetPageClientProps) {
   const router = useRouter();
   const [modal, setModal] = useState<
@@ -170,6 +174,12 @@ export function BudgetPageClient({
   const [additionalEdits, setAdditionalEdits] = useState<Record<string, string>>({});
   const [savingAdditional, setSavingAdditional] = useState<string | null>(null);
   const [, startTransition] = useTransition();
+  // The line detail dialog (loaded on demand by the line's locator; never a Budget id).
+  const [detail, setDetail] = useState<{ entityId: string; tagId: string; label: string; trigger: HTMLElement | null } | null>(null);
+
+  function openDetail(b: SerializedBudgetLine, trigger: HTMLElement | null) {
+    setDetail({ entityId: b.entityId, tagId: b.tagId, label: b.tagName, trigger });
+  }
 
   // A tag can only be budgeted by one entity per period, household-wide —
   // once any entity has a budget line for a tag this period, it's off the
@@ -486,7 +496,14 @@ export function BudgetPageClient({
                                 {formatUSD(b.effectiveBudget)}
                               </td>
                               <td className="px-4 py-2 text-right whitespace-nowrap text-destructive">
-                                {formatUSD(Math.abs(b.actualSpend))}
+                                <button
+                                  type="button"
+                                  onClick={(e) => openDetail(b, e.currentTarget)}
+                                  aria-label={`Details for ${b.tagName}: spent ${formatUSD(Math.abs(b.actualSpend))}`}
+                                  className="underline-offset-2 hover:underline"
+                                >
+                                  {formatUSD(Math.abs(b.actualSpend))}
+                                </button>
                               </td>
                               <td className={`px-4 py-2 text-right whitespace-nowrap font-medium ${b.isOverspent ? "text-destructive" : ""}`}>
                                 {formatUSD(b.remaining)}
@@ -506,6 +523,13 @@ export function BudgetPageClient({
                               </td>
                               <td className="px-4 py-2">
                                 <div className="flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => openDetail(b, e.currentTarget)}
+                                    className="text-xs text-primary hover:underline"
+                                  >
+                                    Details
+                                  </button>
                                   <button onClick={() => onEdit(b)} className="text-xs text-primary hover:underline">
                                     Edit
                                   </button>
@@ -684,6 +708,18 @@ export function BudgetPageClient({
           />
         );
       })()}
+
+      {detail && (
+        <BudgetLineDetailDialog
+          key={`${detail.entityId}|${detail.tagId}|${period}`}
+          bucket={bucket}
+          locator={{ entityId: detail.entityId, tagId: detail.tagId, period }}
+          title={detail.label}
+          allTags={tags}
+          returnFocusTo={detail.trigger}
+          onClose={() => setDetail(null)}
+        />
+      )}
 
       {modal?.type === "edit" && (
         <BudgetEditModal

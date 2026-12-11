@@ -278,6 +278,7 @@ export default async function BudgetsPage({ searchParams }: PageProps) {
             amountCents: e.amountCents,
             frequency: e.frequency,
           }))}
+          bucket={bucket}
         />
       </div>
     </AppShell>

@@ -39,6 +39,8 @@ interface Props {
    * miscategorized transactions are corrected, e.g. the dashboard Spent drill-down).
    */
   mode?: "add" | "replace";
+  /** Called after a tag change is saved and the page refresh is requested (e.g. so a dialog can reload its rows). */
+  onSaved?: () => void;
 }
 
 interface RulePrompt {
@@ -244,6 +246,7 @@ export function InlineTagCell({
   accountNickname,
   accountMask,
   mode = "add",
+  onSaved,
 }: Props) {
   const router = useRouter();
   const [tagIds, setTagIds] = useState(initialTagIds);
@@ -355,6 +358,7 @@ export function InlineTagCell({
     startTransition(async () => {
       await updateTransactionTags(transactionId, ids);
       router.refresh();
+      onSaved?.();
     });
   }
 
