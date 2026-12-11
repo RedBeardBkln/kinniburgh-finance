@@ -164,6 +164,21 @@ const H = vi.hoisted(() => {
             });
             return { count: gone.length };
           },
+          async updateMany(args: { where: { entityId: string; tagId: string; period: { gt: string } }; data: Record<string, unknown> }) {
+            await op("budget.updateMany");
+            const w = args.where;
+            let count = 0;
+            s.rows = s.rows.map((r, idx) => {
+              if (r.entityId !== w.entityId || r.tagId !== w.tagId || !(r.period > w.period.gt)) return r;
+              count++;
+              const old = r;
+              undo.push(() => {
+                s.rows[idx] = old;
+              });
+              return { ...r, ...args.data } as Row;
+            });
+            return { count };
+          },
         },
         auditLog: {
           async create(args: { data: { changeType: string; after: unknown; changedBy: string } }) {
@@ -1183,5 +1198,60 @@ describe("TESTER defect probe: re-adding an ended line must not bring it back in
     for (const m of ["2026-11", "2026-12"]) expect([...view(S.rows, E, m).keys()].sort()).toEqual([A, B].sort());
     for (const m of ["2027-01", "2027-02", "2028-06"]) expect(view(S.rows, E, m).has(OLD)).toBe(true);
     expect(view(S.rows, E, "2026-10").has(OLD)).toBe(true); // its own old row is untouched
+  });
+});
+
+// Owner request 2026-12-11: the detail dialog's "Use this amount" sets the edited month AND every later saved month.
+describe("updateBudgetLine alsoLaterMonths", () => {
+  const E = ENTS[0]!;
+  const E2 = ENTS[1]!;
+  const [A, B] = [TAGS_BY_ENT[0]![0]!, TAGS_BY_ENT[0]![1]!];
+  const world = () => [
+    mk({ entityId: E, tagId: A, period: "2026-10", budgeted: D("100.00") }),
+    mk({ entityId: E, tagId: B, period: "2026-10", budgeted: D("200.00") }),
+    mk({ entityId: E, tagId: A, period: "2026-12", budgeted: D("110.00") }),
+    mk({ entityId: E, tagId: B, period: "2026-12", budgeted: D("200.00") }),
+    mk({ entityId: E, tagId: A, period: "2027-02", budgeted: D("150.00") }),
+    mk({ entityId: E, tagId: B, period: "2027-02", budgeted: D("200.00") }),
+    mk({ entityId: E2, tagId: TAGS_BY_ENT[1]![0]!, period: "2027-02", budgeted: D("5.00") }),
+  ];
+  const amountOf = (entityId: string, tagId: string, period: string) =>
+    S.rows.find((r) => r.entityId === entityId && r.tagId === tagId && r.period === period)?.budgeted?.toString() ?? null;
+
+  it("sets the edited (carried) month and every later saved month of that line only", async () => {
+    setWorld(world());
+    const res = await updateBudgetLine({ entityId: E, tagId: A, period: "2026-11" }, "336.00", { alsoLaterMonths: true });
+    // the first edit also saves the empty in-between month 2027-01, so three later rows are set
+    expect(res).toEqual({ success: true, laterMonthsUpdated: 3 });
+    expect(amountOf(E, A, "2026-10")).toBe("100");
+    for (const m of ["2026-11", "2026-12", "2027-01", "2027-02"]) expect(amountOf(E, A, m)).toBe("336");
+    for (const m of ["2026-10", "2026-11", "2026-12", "2027-02"]) expect(amountOf(E, B, m)).toBe("200");
+    expect(amountOf(E2, TAGS_BY_ENT[1]![0]!, "2027-02")).toBe("5");
+    // months after the latest saved one follow it by carry-forward
+    expect(view(S.rows, E, "2027-05").has(A)).toBe(true);
+    // one transaction, lock first, the later-month write inside it
+    expect(S.txLog.length).toBe(1);
+    expect(S.txLog[0]).toContain("budget.updateMany");
+  });
+
+  it("without the option only the edited month changes", async () => {
+    setWorld(world());
+    const res = await updateBudgetLine({ entityId: E, tagId: A, period: "2026-12" }, "336.00");
+    expect(res).toEqual({ success: true });
+    expect(amountOf(E, A, "2026-12")).toBe("336");
+    expect(amountOf(E, A, "2027-02")).toBe("150");
+    expect(S.txLog[0]).not.toContain("budget.updateMany");
+  });
+
+  it("a later month where the line was ended stays ended", async () => {
+    setWorld(world().filter((r) => !(r.tagId === A && r.period === "2027-02")));
+    const res = await updateBudgetLine({ entityId: E, tagId: A, period: "2026-10" }, "336.00", { alsoLaterMonths: true });
+    expect(res).toEqual({ success: true, laterMonthsUpdated: 1 });
+    expect(amountOf(E, A, "2027-02")).toBeNull();
+  });
+
+  it("refuses unknown options", async () => {
+    setWorld(world());
+    expect(await updateBudgetLine({ entityId: E, tagId: A, period: "2026-12" }, "1.00", { bogus: true } as never)).toEqual({ error: "Invalid options" });
   });
 });

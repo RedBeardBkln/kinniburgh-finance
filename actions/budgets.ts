@@ -81,10 +81,22 @@ function tooFarAhead(period: string): boolean {
   return isTooFarAhead(period, currentPeriodNY(new Date()));
 }
 
+const UpdateLineOptionsSchema = z
+  .object({
+    /**
+     * Also set the same amount on this line's rows in every LATER month that has one (the server finds them inside the
+     * lock; the client never names months). Months after the latest saved one and empty in-between months already
+     * follow the edited month through carry-forward; a later month where the line was ended has no row and stays ended.
+     */
+    alsoLaterMonths: z.boolean().optional(),
+  })
+  .strict();
+
 export async function updateBudgetLine(
   locator: BudgetLineLocator,
-  budgeted: string
-): Promise<{ success: true } | { error: string }> {
+  budgeted: string,
+  options?: { alsoLaterMonths?: boolean }
+): Promise<{ success: true; laterMonthsUpdated?: number } | { error: string }> {
   const user = await requireAuth();
 
   const loc = LocatorSchema.safeParse(locator);
@@ -93,6 +105,9 @@ export async function updateBudgetLine(
   if (!parsed.success) {
     return { error: parsed.error.errors[0]?.message ?? "Invalid amount" };
   }
+  const opts = UpdateLineOptionsSchema.safeParse(options ?? {});
+  if (!opts.success) return { error: "Invalid options" };
+  const alsoLaterMonths = opts.data.alsoLaterMonths === true;
   if (tooFarAhead(loc.data.period)) return { error: TOO_FAR_AHEAD_MESSAGE };
 
   const budgetedDecimal = parsed.data.budgeted ? new Prisma.Decimal(parsed.data.budgeted) : null;
@@ -106,7 +121,13 @@ export async function updateBudgetLine(
     });
     if (!current) throw new BudgetRefusal(STALE_LINE_MESSAGE);
     await tx.budget.update({ where: { id: current.id }, data: { budgeted: budgetedDecimal } });
-    return { success: true as const };
+    if (!alsoLaterMonths) return { success: true as const };
+    // Same line, same entity, every later saved month (rows only: a month without the line keeps it ended).
+    const later = await tx.budget.updateMany({
+      where: { entityId: loc.data.entityId, tagId: loc.data.tagId, period: { gt: loc.data.period } },
+      data: { budgeted: budgetedDecimal },
+    });
+    return { success: true as const, laterMonthsUpdated: later.count };
   });
 
   if ("success" in result) revalidateAll();

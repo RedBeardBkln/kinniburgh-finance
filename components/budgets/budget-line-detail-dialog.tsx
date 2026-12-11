@@ -431,7 +431,12 @@ function ApplySuggestion({ suggestion, detail, onApplied }: { suggestion: Sugges
   function apply() {
     setError(null);
     startSave(async () => {
-      const result = await updateBudgetLine({ entityId: locator.entityId, tagId: locator.tagId, period: locator.period }, centsToAmountString(suggestion.amountCents));
+      // Owner decision 2026-12-11: the suggested amount applies to this month AND every later month.
+      const result = await updateBudgetLine(
+        { entityId: locator.entityId, tagId: locator.tagId, period: locator.period },
+        centsToAmountString(suggestion.amountCents),
+        { alsoLaterMonths: true }
+      );
       if ("error" in result) setError(result.error);
       else {
         setConfirming(false);
@@ -454,7 +459,7 @@ function ApplySuggestion({ suggestion, detail, onApplied }: { suggestion: Sugges
   return (
     <div className="space-y-2 rounded-md border bg-muted/30 p-3 text-xs">
       <p>
-        Set the {detail.line.periodLabel} budget to {roundMoneyText(suggestion.amountCents)}?
+        Set this line to {roundMoneyText(suggestion.amountCents)} for {detail.line.periodLabel} and every later month?
       </p>
       {detail.line.carriedNote && <p className="text-muted-foreground">{detail.line.carriedNote}</p>}
       <div className="flex gap-2">

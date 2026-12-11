@@ -436,19 +436,35 @@ export function BudgetPageClient({
                                 {/* Nested rows show just the leaf tag name (parent's full path is
                                     already shown one row up) prefixed with a connector glyph. */}
                                 {depth > 0 && <span className="mr-1 text-muted-foreground">└</span>}
-                                {hasRecurring ? (
+                                {hasRecurring && (
                                   <button
+                                    type="button"
                                     onClick={() => toggleExpand(b.id)}
-                                    className="inline-flex items-center gap-1 hover:text-primary"
+                                    aria-expanded={isExpanded}
+                                    aria-label={`${isExpanded ? "Hide" : "Show"} recurring expenses for ${b.tagName}`}
+                                    className="mr-1 hover:text-primary"
                                   >
-                                    <span>{isExpanded ? "▾" : "▸"}</span>
-                                    {depth > 0 ? (tagShortNameById.get(b.tagId) ?? b.tagName) : b.tagName}
-                                    <span className="ml-1 rounded-full bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary">
-                                      {b.recurringExpenses.length}
-                                    </span>
+                                    {isExpanded ? "▾" : "▸"}
                                   </button>
-                                ) : (
-                                  depth > 0 ? (tagShortNameById.get(b.tagId) ?? b.tagName) : b.tagName
+                                )}
+                                {/* The line name opens the line's detail dialog (owner request 2026-12-11). */}
+                                <button
+                                  type="button"
+                                  onClick={(e) => openDetail(b, e.currentTarget)}
+                                  className="text-left text-primary underline-offset-2 hover:underline"
+                                >
+                                  {depth > 0 ? (tagShortNameById.get(b.tagId) ?? b.tagName) : b.tagName}
+                                </button>
+                                {hasRecurring && (
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleExpand(b.id)}
+                                    aria-hidden="true"
+                                    tabIndex={-1}
+                                    className="ml-1 rounded-full bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary"
+                                  >
+                                    {b.recurringExpenses.length}
+                                  </button>
                                 )}
                                 {b.source === "carried" && b.carriedFromLabel && (
                                   <span className="block text-[11px] font-normal text-muted-foreground">
@@ -523,13 +539,6 @@ export function BudgetPageClient({
                               </td>
                               <td className="px-4 py-2">
                                 <div className="flex items-center gap-2">
-                                  <button
-                                    type="button"
-                                    onClick={(e) => openDetail(b, e.currentTarget)}
-                                    className="text-xs text-primary hover:underline"
-                                  >
-                                    Details
-                                  </button>
                                   <button onClick={() => onEdit(b)} className="text-xs text-primary hover:underline">
                                     Edit
                                   </button>

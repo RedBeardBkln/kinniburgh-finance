@@ -95,7 +95,8 @@ describe("components/budgets/budget-line-detail-dialog.tsx", () => {
     expect(src).toMatch(/modalPanelClass\(/);
   });
   it("applies a suggestion through the existing locator write path, never a Budget id", () => {
-    expect(src).toContain("updateBudgetLine({ entityId: locator.entityId, tagId: locator.tagId, period: locator.period }, centsToAmountString(suggestion.amountCents))");
+    // the amount applies to this month and every later month (owner request 2026-12-11)
+    expect(src.replace(/\s+/g, " ")).toContain("updateBudgetLine( { entityId: locator.entityId, tagId: locator.tagId, period: locator.period }, centsToAmountString(suggestion.amountCents), { alsoLaterMonths: true } )");
     expect(src).not.toMatch(/budgetId|\bb\.id\b/);
   });
   it("does not import server-only modules or name the carry-forward / seasonal modules", () => {
@@ -111,6 +112,9 @@ describe("the /budgets wiring", () => {
     expect(client).toContain("locator={{ entityId: detail.entityId, tagId: detail.tagId, period }}");
     expect(client).toContain("bucket={bucket}");
     expect((client.match(/openDetail\(b, e\.currentTarget\)/g) ?? []).length).toBe(2);
+    // the line NAME is the link (owner request 2026-12-11); there is no separate Details button
+    expect(client).toMatch(/onClick=\{\(e\) => openDetail\(b, e\.currentTarget\)\}[^>]*>\s*\{depth > 0 \? \(tagShortNameById\.get\(b\.tagId\) \?\? b\.tagName\) : b\.tagName\}/);
+    expect(client).not.toMatch(/>\s*Details\s*</);
     // the Spent button keeps its amount in the accessible name (screen readers hear the figure, not just "Details")
     expect(client).toMatch(/aria-label=\{`Details for \$\{b\.tagName\}: spent \$\{formatUSD\(Math\.abs\(b\.actualSpend\)\)\}`\}/);
   });
