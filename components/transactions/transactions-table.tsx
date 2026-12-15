@@ -502,6 +502,14 @@ export function TransactionsTable({ transactions, allTags, allProjects, assign =
                       {hasNote && (
                         <StickyNote className="h-3.5 w-3.5 shrink-0 text-amber-600" role="img" aria-label="Has a note" />
                       )}
+                      {tx.pending && (
+                        <span
+                          className="shrink-0 rounded-full border border-amber-300 bg-amber-50 px-1.5 py-px text-[10px] font-medium text-amber-800 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200"
+                          title="Not cleared yet: the bank has not posted this transaction, so it is not in the account's balance"
+                        >
+                          Pending
+                        </span>
+                      )}
                     </div>
                     {tx.description && (
                       <p className="text-xs text-muted-foreground truncate">{tx.description}</p>
