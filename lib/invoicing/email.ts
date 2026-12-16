@@ -115,12 +115,12 @@ const PAY_BUTTON_COLOUR = "#7A6200";
  * that ignore padding on links) around an inline-block anchor with the same background, padding, rounded corners and white bold text.
  * Inline styles only. The URL appears ONLY in the href (escaped), never as visible text; the plain-text part keeps it written out.
  */
-function payButtonHtml(payUrl: string): string {
+function payButtonHtml(payUrl: string, label = "View and pay online"): string {
   const c = PAY_BUTTON_COLOUR;
   return (
     `<table role="presentation" cellspacing="0" cellpadding="0" border="0" style="margin:8px 0 6px;border-collapse:separate"><tr>` +
     `<td align="center" bgcolor="${c}" style="border-radius:6px;background-color:${c}">` +
-    `<a href="${escapeHtml(payUrl)}" style="display:inline-block;padding:12px 24px;border:1px solid ${c};border-radius:6px;background-color:${c};color:#FFFFFF;font-family:Arial,Helvetica,sans-serif;font-size:15px;font-weight:bold;line-height:1.2;text-decoration:none">View and pay online</a>` +
+    `<a href="${escapeHtml(payUrl)}" style="display:inline-block;padding:12px 24px;border:1px solid ${c};border-radius:6px;background-color:${c};color:#FFFFFF;font-family:Arial,Helvetica,sans-serif;font-size:15px;font-weight:bold;line-height:1.2;text-decoration:none">${escapeHtml(label)}</a>` +
     `</td></tr></table>`
   );
 }
@@ -155,6 +155,64 @@ export function buildInvoiceEmail(i: InvoiceEmailInput): InvoiceEmail {
         : idx === payIndex && payUrl
           ? payButtonHtml(payUrl)
           : payIndex >= 0 && idx === payIndex + 1
+            ? `<p style="margin:0 0 4px;font-size:12px;color:#6B645A">${escapeHtml(l)}</p>`
+            : `<p style="margin:0 0 4px">${escapeHtml(l)}</p>`
+    )
+    .join("")}</body></html>`;
+  return { subject, text, html };
+}
+
+export interface InvoiceLinkEmailInput {
+  displayNumber: string;
+  businessName: string;
+  totalText: string;
+  balanceText: string;
+  dueText: string;
+  footerText: string | null;
+  /** The client's view link (/i/<token>); required. */
+  linkUrl: string;
+  /** Whether the link's page offers "Pay online" right now (decided by the action); the button then says "View and pay online". */
+  payOnline: boolean;
+}
+
+/**
+ * "Email link to client": a short e-mail that carries ONLY the client's view link (no PDF attached; the page has the PDF). Same rules
+ * as the invoice e-mail: header-bound values have CR/LF removed, the HTML is escaped, the URL appears in the HTML only as the button's
+ * href, no bank / remit-to text. Returns null when the link is not a plain http(s) URL (the action then sends nothing).
+ */
+export function buildInvoiceLinkEmail(i: InvoiceLinkEmailInput): InvoiceEmail | null {
+  const url = safePayUrl(i.linkUrl);
+  if (!url) return null;
+  const number = headerSafe(i.displayNumber);
+  const business = headerSafe(i.businessName);
+  const subject = headerSafe(`Invoice ${number} from ${business}`);
+  const paid = i.balanceText !== i.totalText;
+  const label = i.payOnline ? "View and pay online" : "View invoice";
+  const linkLine = `${label}: ${url}`;
+  const lines = [
+    "Hello,",
+    "",
+    `Invoice ${number} from ${business} for ${i.totalText} is ready to view online.`,
+    paid ? `The balance due is ${i.balanceText}.` : null,
+    `${headerSafe(i.dueText)}.`,
+    "",
+    linkLine,
+    i.payOnline ? ACH_PREFERRED_TEXT : null,
+    "You can download a PDF copy from the same page.",
+    "",
+    "If you have any questions, simply reply to this e-mail.",
+    "",
+    headerSafe(i.footerText ?? "") || "Thank you for your business.",
+    business,
+  ].filter((l): l is string => l !== null);
+  const text = lines.join("\n");
+  const html = `<!doctype html><html><body style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.5;color:#201D16">${lines
+    .map((l) =>
+      l === ""
+        ? ""
+        : l === linkLine
+          ? payButtonHtml(url, label)
+          : l === ACH_PREFERRED_TEXT
             ? `<p style="margin:0 0 4px;font-size:12px;color:#6B645A">${escapeHtml(l)}</p>`
             : `<p style="margin:0 0 4px">${escapeHtml(l)}</p>`
     )

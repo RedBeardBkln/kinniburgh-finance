@@ -97,6 +97,7 @@ const CALLS: Record<string, () => Promise<unknown>> = {
   linkPayoutDeposit: () => payments.linkPayoutDeposit({ slug: SLUG, depositTransactionId: U, paymentIds: [U] }),
   // client links (Phase 2)
   createPayLink: () => links.createPayLink({ slug: SLUG, documentId: U, requestKey: U }),
+  emailPayLink: () => links.emailPayLink({ slug: SLUG, documentId: U, requestKey: U }),
   revokePayLinks: () => links.revokePayLinks({ slug: SLUG, documentId: U }),
   replacePayLink: () => links.replacePayLink({ slug: SLUG, documentId: U, requestKey: U }),
   // Benchtop time import

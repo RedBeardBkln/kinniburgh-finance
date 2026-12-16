@@ -101,6 +101,7 @@ function eventLabel(kind: string, data: Record<string, string | number | boolean
   if (kind === "emailed") {
     const n = typeof data.recipientCount === "number" ? data.recipientCount : null;
     const resent = typeof data.sendNumber === "number" && data.sendNumber > 1;
+    if (data.linkOnly === true) return `Invoice link e-mailed${n ? ` to ${n} recipient${n === 1 ? "" : "s"}` : ""}${data.payLink === true ? " (with Pay online)" : ""}`;
     return `${resent ? "Resent by e-mail" : base}${n ? ` to ${n} recipient${n === 1 ? "" : "s"}` : ""}${data.payLink === true ? ", with a pay link" : ""}`;
   }
   if (kind === "stripe_flag" && typeof data.reason === "string" && data.reason in STRIPE_FLAG_LABELS) return `${base}: ${STRIPE_FLAG_LABELS[data.reason as StripeFlagReason]}`;
@@ -538,7 +539,16 @@ export default async function InvoiceDetailPage({ params, searchParams }: PagePr
           </CardHeader>
           <CardContent>
             {links.status === "ok" ? (
-              <PayLinksCard slug={slug} documentId={detail.id} links={links.links} canEdit={ctx.owner.allowed} issued={detail.status === "issued"} />
+              <PayLinksCard
+                slug={slug}
+                documentId={detail.id}
+                links={links.links}
+                canEdit={ctx.owner.allowed}
+                issued={detail.status === "issued"}
+                recipients={ctx.owner.allowed ? recipients : []}
+                emailReady={emailPreflight(process.env).ok}
+                payOnlineNow={eligible.ok}
+              />
             ) : (
               <p className="text-sm text-muted-foreground">{PAY_FEATURE_NOT_SET_UP}</p>
             )}

@@ -148,6 +148,7 @@ const CALLS: Record<string, Call> = {
   setOnlinePayments: () => setup.setOnlinePayments({ slug: SLUG, enabled: true }),
   setPublicLinkTtl: () => setup.setPublicLinkTtl({ slug: SLUG, days: 30 }),
   createPayLink: (i) => links.createPayLink({ slug: SLUG, documentId: i.invoice, requestKey: "77777777-7777-4777-8777-777777777777" }),
+  emailPayLink: (i) => links.emailPayLink({ slug: SLUG, documentId: i.invoice, requestKey: "99999999-9999-4999-8999-999999999999" }),
   revokePayLinks: (i) => links.revokePayLinks({ slug: SLUG, documentId: i.invoice }),
   replacePayLink: (i) => links.replacePayLink({ slug: SLUG, documentId: i.invoice, requestKey: "88888888-8888-4888-8888-888888888888" }),
 };
@@ -164,17 +165,17 @@ function exportedNamesFromSource(): string[] {
 }
 
 describe("independent Eva / stranger / anonymous refusal matrix", () => {
-  it("the call table covers exactly the exports read from the source (48), no more, no fewer", () => {
+  it("the call table covers exactly the exports read from the source (49), no more, no fewer", () => {
     const names = exportedNamesFromSource();
     expect(names.filter((n) => n.startsWith("NONFUNCTION_EXPORT"))).toEqual([]);
-    expect(names).toHaveLength(48);
+    expect(names).toHaveLength(49);
     expect([...names].sort()).toEqual(Object.keys(CALLS).sort());
   });
 
   it.each([
     ["Eva (real household user, not the owner)", EVA, NOT_INVOICING_OWNER_MESSAGE],
     ["a signed-in id that is in no user row", NOBODY, NOT_INVOICING_OWNER_MESSAGE],
-  ])("%s: all 48 actions refuse with the owner message, nothing changes, nothing leaks", async (_l, who, msg) => {
+  ])("%s: all 49 actions refuse with the owner message, nothing changes, nothing leaks", async (_l, who, msg) => {
     const ids = await build();
     const before = snapshot();
     asUser(who);

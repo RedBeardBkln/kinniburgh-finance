@@ -875,8 +875,9 @@ export async function restoreIssuedVersion(args: { entityId: string; userId: str
 /**
  * Records a delivered e-mail: the first send sets `sentAt`, every send sets `lastSentAt` and adds one to `sendCount`, and the
  * timeline gets an "emailed" row (recipient count and send number only; never an address). Only an issued invoice is marked.
+ * `linkOnly` marks the "Email link to client" e-mail (the client's view link, no PDF attached); it counts as a send as well.
  */
-export async function markInvoiceSent(args: { entityId: string; userId: string; documentId: string; recipientCount: number; at: Date; payLink?: boolean }): Promise<{ sendCount: number }> {
+export async function markInvoiceSent(args: { entityId: string; userId: string; documentId: string; recipientCount: number; at: Date; payLink?: boolean; linkOnly?: boolean }): Promise<{ sendCount: number }> {
   const { entityId, userId, documentId, recipientCount, at } = args;
   return db.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT "id" FROM "BillingDocument" WHERE "id" = ${documentId} FOR UPDATE`;
@@ -887,7 +888,7 @@ export async function markInvoiceSent(args: { entityId: string; userId: string; 
       where: { id: documentId, entityId, kind: "invoice", status: "issued" },
       data: { sentAt: doc.sentAt ?? at, lastSentAt: at, sendCount },
     });
-    await appendEvent(tx, { entityId, kind: "emailed", actorId: userId, documentId, clientId: doc.clientId, data: { recipientCount, sendNumber: sendCount, payLink: args.payLink === true } });
+    await appendEvent(tx, { entityId, kind: "emailed", actorId: userId, documentId, clientId: doc.clientId, data: { recipientCount, sendNumber: sendCount, payLink: args.payLink === true, ...(args.linkOnly === true ? { linkOnly: true } : {}) } });
     return { sendCount };
   }, TX_OPTIONS);
 }
